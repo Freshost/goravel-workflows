@@ -71,6 +71,45 @@ Commands use the configured queue. Restrict command access to authorized operato
 
 `FailureCode` distinguishes handler errors, failed steps, exhausted transient retries, timeouts, cancelled dependencies, panics and output encoding errors. Check the step's `Failure` and `Attempts` for a failed step. Exception text and panic values are never included in these categories. Earlier runs can have an empty code.
 
+### Queue control
+
+```sh
+./artisan workflows:pause
+./artisan workflows:retry --all --workflow=review.v1
+./artisan workflows:resume
+```
+
+Pause blocks new claims across processes for this queue, including jobs already in the broker. Running handlers continue to their next suspension or completion. Producers and schedules still admit work. Check `Paused` with `workflows:status`. After resume, existing publication reservations may take up to 30 seconds to expire.
+
+Bulk retry applies the same eligibility rules as a single retry. The workflow filter is an exact versioned definition name. Omitting it retries every eligible failed root in the configured queue. An empty explicit filter is rejected. Review idempotency before running either command.
+
 Retry refuses histories with failed child joins or timed-out waits. Reconcile those external effects before deliberately submitting a new run with a new ID. Retry accepts a failed root and reuses its ID, successful checkpoints, timers and consumed signals. It clears failed step entries, the handler retry counter and the failure code. Check external effects first. Retry cannot undo child runs or reset application records. Cancel includes descendants. Use domain commands whenever application state must change with the run.
 
 Prune compacts up to 500 old completed or cancelled runs per call. Repeat until the count reaches zero. It removes journals and signals while retaining the ID, input and outcome for deduplication and lookup. Failed runs remain available for retry. Compaction is irreversible and does not erase personal data from retained fields.
+
+## Testing and worker events
+
+Use an isolated recorder to test producers without infrastructure.
+
+```go
+fake := workflow.Fake()
+review := workflow.Definition[string, bool]{Name: "review.v1"}
+_, err := review.Start(t.Context(), fake.Engine, "draft", models.Options{ID: "doc-7"})
+if err != nil {
+    t.Fatal(err)
+}
+fake.AssertStarted(t, review.Name, "doc-7")
+```
+
+The recorder supports admission via `Start` and `EnqueueInTransaction` on its default queue. It records the request immediately. Use integration tests for transaction rollback, queue delivery, workers and results. The fake has no global state.
+
+Set the optional callback before starting workers.
+
+```go
+e.OnEvent = func(event workflow.Event) {
+    slog.Info("workflow transition", "queue", event.Queue, "workflow", event.Workflow,
+        "id", event.ID, "state", event.State, "failure", event.FailureCode)
+}
+```
+
+Events report `claimed`, `waiting`, `completed` and `failed` after the corresponding store operation succeeds. Direct engine cancellation reports `cancel_requested` for the requested ID, which can already be terminal. Store-only administration bypasses the callback. Events omit inputs, outputs, panic text and signal values. Keep callbacks fast and concurrency-safe. Panics are contained. These process-local observations can be lost on a crash and must never drive business effects.

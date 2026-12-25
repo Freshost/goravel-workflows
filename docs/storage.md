@@ -6,6 +6,8 @@ For v0.1.2, stop old workers and dispatchers, run `workflows:migrate` and restar
 
 Run `workflows:migrate` before starting v0.1.3. Migration 004 adds the retry timestamp for isolated schedule failures.
 
+For v0.2.0 stop old dispatchers and workers, run `./artisan workflows:migrate` and restart all processes. Migration 005 adds a shared pause table. Older workers cannot honor a pause. The migrator applies any earlier pending migrations in the same invocation.
+
 ## Custom stores
 
 Pass a queue-scoped [contracts.Store](../contracts/store.go) to `workflow.NewWithStore(store, app.MakeQueue(), connection)`. Changing only the Goravel queue driver needs no custom store. Implement these invariants using [PostgreSQL](../drivers/postgres) as a reference.
@@ -15,7 +17,7 @@ Pass a queue-scoped [contracts.Store](../contracts/store.go) to `workflow.NewWit
 - Return a generation-bound `contracts.Lease` with the input and opaque JSON journal. Fence every mutation after cancellation, expiry or reassignment with `contracts.ErrLostLease`. Persist checkpoints atomically. Wake waiting parents when children finish.
 - Deduplicate signals by run and key. Receive in sequence after the topic cursor through the deadline. Return `sql.ErrNoRows` when absent. Check the cursor again atomically when suspending to avoid losing a concurrent wake.
 - Implement `contracts.ChildWaiter` on leases to use durable joins. Check child terminal state during dispatch and claim, including completion racing suspension. Other drivers retain one-second polling. Implement `contracts.FailureRecorder` to store failure codes with terminal transitions.
-- Implement `contracts.Monitor` for status and health and `contracts.Operations` for optional administration. Exercise duplicate delivery, rollback, expired claims, cross-queue access and concurrent signals against the real backend before using it.
+- Implement `contracts.QueueControl` for pause and bulk retry, `contracts.Monitor` for status and health and `contracts.Operations` for optional administration. Exercise duplicate delivery, rollback, expired claims, cross-queue access and concurrent signals against the real backend before using it.
 
 ## Moving from DBOS
 
