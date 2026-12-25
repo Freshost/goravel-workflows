@@ -141,7 +141,13 @@ func (e *Engine) Resume(ctx context.Context, id string) error {
 		}
 	}()
 	defer func() { cancel(); <-done }()
-	return c.execute(fn, claim.Input)
+	c.event = Event{ID: id, Workflow: claim.Workflow, State: "claimed"}
+	e.emit(c.event)
+	if err = c.execute(fn, claim.Input); err != nil {
+		return err
+	}
+	e.emit(c.event)
+	return nil
 }
 
 func (e *Engine) Worker() queue.Worker {

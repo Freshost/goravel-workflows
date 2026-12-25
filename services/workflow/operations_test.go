@@ -21,11 +21,18 @@ import (
 
 type cli struct {
 	console.Context
-	ctx      context.Context
-	id, line string
+	ctx              context.Context
+	id, line, filter string
+	all              bool
 }
 
-func (c *cli) Option(string) string        { return c.id }
+func (c *cli) Option(key string) string {
+	if key == "workflow" {
+		return c.filter
+	}
+	return c.id
+}
+func (c *cli) OptionBool(string) bool      { return c.all }
 func (c *cli) OptionInt(string) int        { return 1 }
 func (c *cli) Line(s string)               { c.line = s }
 func (c *cli) Value(k any) any             { return c.ctx.Value(k) }
@@ -39,7 +46,7 @@ func TestAdministration(t *testing.T) {
 	require.NoError(t, e.Migrate(ctx))
 	var versions int
 	require.NoError(t, orm.Query().Raw("SELECT count(*) FROM gw_migrations").Scan(&versions))
-	require.Equal(t, 4, versions)
+	require.Equal(t, 5, versions)
 	store := e.Store.(contracts.Operations)
 	actions := commands.Operations(func() (contracts.Operations, error) { return store, nil })
 	run := func(name, id string) string {

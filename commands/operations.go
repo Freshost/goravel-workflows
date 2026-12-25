@@ -17,20 +17,51 @@ func Operations(resolve func() (contracts.Operations, error)) []console.Command 
 	return []console.Command{
 		operation("list", "List recent workflow runs", resolve, &command.IntFlag{Name: "limit", Value: 25, Usage: "Maximum runs (1-1000)"}),
 		operation("show", "Show a workflow run and its steps", resolve, id),
-		operation("retry", "Requeue a failed root and retain successful steps", resolve, id),
+		operation("retry", "Requeue failed roots and retain successful steps", resolve,
+			&command.StringFlag{Name: "id", Usage: "Workflow run ID"},
+			&command.BoolFlag{Name: "all", Usage: "Retry every eligible failed root in this queue"},
+			&command.StringFlag{Name: "workflow", Usage: "Exact definition name for --all"}),
+		operation("pause", "Stop new claims in this queue", resolve),
+		operation("resume", "Allow new claims in this queue", resolve),
 		operation("cancel", "Cancel a run and its descendants", resolve, id),
 		operation("prune", "Compact up to 500 completed or cancelled histories", resolve, &command.IntFlag{Name: "days", Required: true, Usage: "Days of terminal history to retain"}),
 	}
 }
 
-func operation(name, description string, resolve func() (contracts.Operations, error), flag command.Flag) *Command {
-	return &Command{signature: "workflows:" + name, description: description, flags: []command.Flag{flag}, run: func(ctx console.Context) error {
+func operation(name, description string, resolve func() (contracts.Operations, error), flags ...command.Flag) *Command {
+	return &Command{signature: "workflows:" + name, description: description, flags: flags, run: func(ctx console.Context) error {
 		store, err := resolve()
 		if err != nil {
 			return err
 		}
 		var value any
 		switch name {
+		case "pause", "resume":
+			control, ok := store.(contracts.QueueControl)
+			if !ok {
+				return errors.New("store does not support queue control")
+			}
+			return control.SetPaused(ctx, name == "pause")
+		case "retry":
+			id, all, workflow := ctx.Option("id"), ctx.OptionBool("all"), ctx.Option("workflow")
+			if all == (id != "") || (!all && workflow != "") {
+				return errors.New("use --id or --all with an optional --workflow filter")
+			}
+			if all {
+				control, ok := store.(contracts.QueueControl)
+				if !ok {
+					return errors.New("store does not support bulk retry")
+				}
+				count, err := control.RetryAll(ctx, workflow)
+				if err != nil {
+					return err
+				}
+				ctx.Line(fmt.Sprintf("Requeued %d failed roots", count))
+				return nil
+			}
+			if err = store.Retry(ctx, id); err == nil {
+				value, err = store.Show(ctx, id)
+			}
 		case "list":
 			value, err = store.List(ctx, ctx.OptionInt("limit"))
 		case "prune":
@@ -48,9 +79,6 @@ func operation(name, description string, resolve func() (contracts.Operations, e
 			id := ctx.Option("id")
 			if id == "" {
 				return errors.New("run ID required")
-			}
-			if name == "retry" {
-				err = store.Retry(ctx, id)
 			}
 			if name == "cancel" {
 				err = store.Cancel(ctx, id, true)

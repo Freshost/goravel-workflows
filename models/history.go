@@ -24,6 +24,7 @@ type History struct {
 
 // QueueStatus excludes sleeping timers from the age of pending work.
 type QueueStatus struct {
+	Paused                                         bool
 	Queue, Connection, Driver, Store               string
 	Ready, Running, Waiting, Failed, ExpiredLeases int64
 	OldestPendingSeconds                           int64

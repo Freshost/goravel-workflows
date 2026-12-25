@@ -17,6 +17,7 @@ type Context struct {
 	lease   contracts.Lease
 	seen    map[string]bool
 	journal map[string]record
+	event   Event
 }
 
 type record struct {
@@ -62,6 +63,8 @@ func must(err error) {
 const defaultTransientRetries = 5
 
 func (c *Context) fail(code string) error {
+	c.event.State = "failed"
+	c.event.FailureCode = code
 	if store, ok := c.lease.(contracts.FailureRecorder); ok {
 		return store.Fail(c, code)
 	}
@@ -73,6 +76,7 @@ func (c *Context) execute(fn handler, input []byte) (err error) {
 		switch v := recover().(type) {
 		case nil:
 		case pause:
+			c.event.State = "waiting"
 			if v.child != "" {
 				err = c.lease.(contracts.ChildWaiter).SuspendChild(c, v.child, v.at)
 				return
@@ -86,6 +90,7 @@ func (c *Context) execute(fn handler, input []byte) (err error) {
 	}()
 	out, runErr := fn(c, input)
 	if wait, ok := runErr.(recheck); ok {
+		c.event.State = "waiting"
 		return c.lease.Suspend(c, time.Now().Add(wait.delay), "", 0)
 	}
 	if IsTransient(runErr) {
@@ -97,6 +102,7 @@ func (c *Context) execute(fn handler, input []byte) (err error) {
 		r.Kind = "handler"
 		r.Attempts++
 		c.save("", r)
+		c.event.State = "waiting"
 		return c.lease.Suspend(c, time.Now().Add(5*time.Second), "", 0)
 	}
 	if runErr != nil {
@@ -115,6 +121,7 @@ func (c *Context) execute(fn handler, input []byte) (err error) {
 	if err != nil {
 		return c.fail("result_encoding")
 	}
+	c.event.State = "completed"
 	return c.lease.Finish(c, data, true)
 }
 

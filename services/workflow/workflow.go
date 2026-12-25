@@ -38,6 +38,7 @@ type Engine struct {
 	handlers         map[string]handler
 	Limit            int
 	RetentionDays    int
+	OnEvent          func(Event)
 	BrokerHealth     func(context.Context, string) error
 	lease            time.Duration
 }

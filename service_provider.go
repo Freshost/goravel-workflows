@@ -57,6 +57,7 @@ func (*ServiceProvider) Boot(app foundation.Application) {
 	})
 	ops = append(ops, commands.Monitor(func() (contracts.Monitor, error) { return Resolve(app) })...)
 	app.Commands(append(ops,
+		&commands.MakeWorkflow{Directory: app.BasePath("app", "workflows")},
 		commands.NewMigrate(run((*workflow.Engine).Migrate)),
 		commands.NewDispatch(run((*workflow.Engine).RunDispatcher)),
 	))

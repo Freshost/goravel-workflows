@@ -59,15 +59,17 @@ func (s *Store) Show(ctx context.Context, id string) (models.History, error) {
 	return history, nil
 }
 
-// Retry preserves completed effects, timers and consumed signals. Child results
-// may already have been observed by a parent, so only retry failed roots.
-func (s *Store) Retry(ctx context.Context, id string) error {
-	result, err := s.db.WithContext(ctx).Query().Exec(`UPDATE gw_runs SET status='ready',
+const retryRoots = `UPDATE gw_runs SET status='ready',
  due=now(),dispatch_after=now(),finished_at=NULL,wait_topic='',failure_code='',
  journal=COALESCE((SELECT jsonb_object_agg(key,value) FROM jsonb_each(journal)
  WHERE key<>'' AND NOT (value->>'Kind'='step' AND COALESCE(value->>'Failure','') IN ('failed','transient_exhausted'))),'{}'::jsonb)
- WHERE queue=? AND id=? AND status='failed' AND parent IS NULL AND pruned_at IS NULL
- AND NOT EXISTS (SELECT 1 FROM jsonb_each(journal) WHERE value->>'Kind'<>'step' AND COALESCE(value->>'Failure','')<>'')`, s.name, id)
+ WHERE queue=? AND status='failed' AND parent IS NULL AND pruned_at IS NULL
+ AND NOT EXISTS (SELECT 1 FROM jsonb_each(journal) WHERE value->>'Kind'<>'step' AND COALESCE(value->>'Failure','')<>'')`
+
+// Retry preserves completed effects, timers and consumed signals. Child results
+// may already have been observed by a parent, so only retry failed roots.
+func (s *Store) Retry(ctx context.Context, id string) error {
+	result, err := s.db.WithContext(ctx).Query().Exec(retryRoots+" AND id=?", s.name, id)
 	if err != nil {
 		return err
 	}
@@ -105,13 +107,42 @@ func (s *Store) Snapshot(ctx context.Context) (models.QueueStatus, error) {
 	// Count the non-null failure column so a pre-003 schema fails the health check.
 	var status models.QueueStatus
 	err := s.db.WithContext(ctx).Query().Raw(`SELECT
+ EXISTS (SELECT 1 FROM gw_paused_queues WHERE queue=?) AS paused,
  count(*) FILTER (WHERE status='ready') AS ready,
  count(*) FILTER (WHERE status='running') AS running,
  count(*) FILTER (WHERE status='waiting') AS waiting,
  count(failure_code) FILTER (WHERE status='failed') AS failed,
  count(*) FILTER (WHERE status='running' AND lease_until<=now()) AS expired_leases,
  COALESCE(floor(extract(epoch FROM now() - min(due) FILTER (WHERE status IN ('ready','waiting') AND due<=now()))),0)::bigint AS oldest_pending_seconds
- FROM gw_runs WHERE queue=? AND status IN ('ready','running','waiting','failed')`, s.name).Scan(&status)
+ FROM gw_runs WHERE queue=? AND status IN ('ready','running','waiting','failed')`, s.name, s.name).Scan(&status)
 	status.Store = "postgres"
 	return status, err
+}
+
+func (s *Store) RetryAll(ctx context.Context, workflow string) (int64, error) {
+	query := retryRoots
+	args := []any{s.name}
+	if workflow != "" {
+		query += " AND workflow=?"
+		args = append(args, workflow)
+	}
+	result, err := s.db.WithContext(ctx).Query().Exec(query, args...)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected, nil
+}
+
+func (s *Store) SetPaused(ctx context.Context, paused bool) error {
+	return s.db.WithContext(ctx).Transaction(func(tx orm.Query) error {
+		if _, err := tx.Exec(queueLock, s.name); err != nil {
+			return err
+		}
+		if paused {
+			_, err := tx.Exec("INSERT INTO gw_paused_queues(queue) VALUES (?) ON CONFLICT DO NOTHING", s.name)
+			return err
+		}
+		_, err := tx.Table("gw_paused_queues").Where("queue", s.name).Delete()
+		return err
+	})
 }

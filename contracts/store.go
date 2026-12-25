@@ -77,3 +77,9 @@ type Monitor interface {
 type BrokerHealth interface {
 	CheckQueue(context.Context, string) error
 }
+
+// QueueControl manages a queue across all processes sharing the store.
+type QueueControl interface {
+	SetPaused(context.Context, bool) error
+	RetryAll(ctx context.Context, workflow string) (int64, error)
+}

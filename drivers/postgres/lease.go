@@ -60,9 +60,11 @@ func (l *lease) update(ctx context.Context, values map[string]any) error {
 	return nil
 }
 
+const queueLock = "SELECT pg_advisory_xact_lock(hashtextextended(?, 142))"
+
 // A suspended partition head retains its place through retries. Claim rechecks
 // eligibility because broker ordering, duplicate deliveries and timing can vary.
-const eligible = `r.queue=? AND ((r.status IN ('ready','waiting') AND r.due<=now())
+const eligible = `r.queue=? AND NOT EXISTS (SELECT 1 FROM gw_paused_queues WHERE queue=r.queue) AND ((r.status IN ('ready','waiting') AND r.due<=now())
  OR (r.status='running' AND r.lease_until<=now())
  OR (r.status='waiting' AND r.wait_child IS NOT NULL AND EXISTS (
  SELECT 1 FROM gw_runs child WHERE child.id=r.wait_child AND child.parent=r.id
@@ -93,7 +95,7 @@ func (e *Store) Claim(ctx context.Context, id string, limit int, ttl time.Durati
 	}
 	err := e.db.WithContext(ctx).Transaction(func(tx orm.Query) error {
 		// Serialize only the admission decision across competing worker processes.
-		if _, err := tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended(?, 142))", e.name); err != nil {
+		if _, err := tx.Exec(queueLock, e.name); err != nil {
 			return err
 		}
 		return tx.Raw(`UPDATE gw_runs r SET status='running',generation=generation+1,
