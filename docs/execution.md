@@ -1,0 +1,40 @@
+# Execution and recovery
+
+## Ownership
+
+Use one database or isolated schema per application. Treat run IDs as unique across that schema, even across queues. Authorize every caller and scope IDs, partition keys and signal keys before handing them to the engine. Queue names identify a single delivery connection within a schema. Keep the queue, concurrency limit and registered versions consistent across workers. An omitted or zero limit permits unlimited active claims. Worker parallelism still follows Goravel configuration.
+
+Use one engine per queue. With the service provider, resolve the singleton during boot before consuming jobs. For additional queues call `workflows.New(pool, app.MakeQueue(), connection, queueName)` with the default ORM pool. Run `e.RunDispatcher(ctx)` for that queue and obtain its native consumer from `worker := e.Worker()`. Call `worker.Run()` in the worker process and `worker.Shutdown()` once on shutdown. Bind the execution context with `e.WithContext(ctx)` before starting if the host owns shutdown. Avoid starting another consumer of that queue without the same job registry.
+
+## Transactions and recovery
+
+Use a stable operation ID for each logical run. Submitting the same input, name, queue, priority, partition and parent under the same ID is idempotent. A mismatch returns `ErrConflict`. For a business write, call `EnqueueInTransaction` in the same PostgreSQL database and schema and propagate any error to roll back. Returning from the call does not imply a commit. A separate connection cannot observe the pending dispatch until commit.
+
+An eligible row doubles as the outbox. The dispatcher reserves a 30-second publication window, then publishes outside the transaction. An unclaimed run becomes eligible again. An executing worker renews its 30-second lease every ten seconds. An expired or superseded worker cannot save a checkpoint. PostgreSQL remains authoritative on failed acknowledgements. Goravel's database queue may retain abandoned reservations after process death. Monitor queue storage separately.
+
+An empty partition permits independent runs. In each nonempty partition, the lowest numeric priority wins among queued runs, with sequence as the tie-breaker. A started run retains its partition through waits and retries. Serialize related producers if concurrent uncommitted changes must have a defined order. Never wait for a child queued behind its parent in the same partition.
+
+## Replay rules
+
+Handlers re-enter from the beginning. Keep control flow deterministic and give each step, timer, join and signal wait a stable unique key. Register a new versioned name for incompatible changes. Keep old handlers until their runs finish. Never share a workflow context across goroutines or intercept the engine's internal suspension panic. Deferred code executes on suspension too.
+
+```go
+receipt, err := workflows.Step(c, "apply", workflows.Retry{
+    MaxRetries: 7,
+    Base: time.Second,
+    Max: time.Minute,
+    Retryable: isTransient,
+}, func(ctx context.Context) (Receipt, error) {
+    return apply(ctx, c.ID+"/apply")
+})
+```
+
+A retry budget of seven allows eight observed attempts. A crash before a checkpoint can repeat an external action. Pass a stable idempotency key and honor context cancellation. Store sanitized JSON results, including any failure details needed by a handler. The engine returns `ErrFailed` on a terminal step failure. A handler may persist a business failure and return a normal result. Unhandled errors and panics fail the run.
+
+Use `Sleep(c, key, duration)` and `WaitForSignal[T](c, key, topic, timeout)` to release the worker. A nonpositive signal timeout waits indefinitely. Signals are deduplicated by run and signal key and consumed in order per topic. Start parallel children with `definition.Child(c, input, options)` before calling each handle's `Await(c, key, timeout)`. Use a unique child ID per parent and step. `e.Cancel(ctx, id, true)` also cancels descendants. A cancellation fences writes immediately. In-flight code observes cancellation on lease refresh and external actions already accepted cannot be undone.
+
+## Scheduling and retention
+
+Use `Schedule`, `Schedules(ctx, prefix)` and `Unschedule` on the target engine. A schedule uses a five- or six-field cron expression and IANA zone. The versioned handler accepts `Tick[T]` containing the schedule name, UTC scheduled time and typed input. Missed intervals are coalesced and ticks older than the current minute are skipped. Keep hosts synchronized.
+
+The journal is stored as JSONB on each run. Keep inputs and results small and store large objects externally. The package does not prune history. Retain run identities for the full deduplication window. Protect and back up the database, including recorded signals. No external side effect has an exactly-once guarantee.
