@@ -39,7 +39,7 @@ func (s Schedule) next(now time.Time) (time.Time, error) {
 	return next.UTC(), nil
 }
 
-func (e *Engine) Schedule(ctx context.Context, s Schedule) error {
+func (e *PostgresStore) Schedule(ctx context.Context, s Schedule) error {
 	if s.Name == "" || s.Workflow == "" {
 		return errors.New("schedule and workflow names required")
 	}
@@ -57,11 +57,11 @@ func (e *Engine) Schedule(ctx context.Context, s Schedule) error {
  IS DISTINCT FROM (excluded.workflow,excluded.expression,excluded.zone,excluded.input)`, s.Name, s.Workflow, e.name, s.Expression, s.Zone, string(s.Input), next)
 	return err
 }
-func (e *Engine) Unschedule(ctx context.Context, name string) error {
+func (e *PostgresStore) Unschedule(ctx context.Context, name string) error {
 	_, err := e.db.ExecContext(ctx, "DELETE FROM gw_schedules WHERE queue=$1 AND name=$2", e.name, name)
 	return err
 }
-func (e *Engine) Schedules(ctx context.Context, prefix string) ([]Schedule, error) {
+func (e *PostgresStore) Schedules(ctx context.Context, prefix string) ([]Schedule, error) {
 	rows, err := e.db.QueryContext(ctx, "SELECT name,workflow,expression,zone,input,next_at FROM gw_schedules WHERE queue=$1 AND starts_with(name,$2) ORDER BY name", e.name, prefix)
 	if err != nil {
 		return nil, err
@@ -80,7 +80,7 @@ func (e *Engine) Schedules(ctx context.Context, prefix string) ([]Schedule, erro
 	return list, rows.Err()
 }
 
-func (e *Engine) fire(ctx context.Context) error {
+func (e *PostgresStore) fire(ctx context.Context) error {
 	for i := 0; i < 64; i++ {
 		err := e.fireOne(ctx)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -92,7 +92,7 @@ func (e *Engine) fire(ctx context.Context) error {
 	}
 	return nil
 }
-func (e *Engine) fireOne(ctx context.Context) error {
+func (e *PostgresStore) fireOne(ctx context.Context) error {
 	tx, err := e.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -113,11 +113,11 @@ func (e *Engine) fireOne(ctx context.Context) error {
 	// A missed tick is eligible only inside its original minute. Never replay a backlog.
 	if now.UTC().Truncate(time.Minute).Equal(s.Next.UTC().Truncate(time.Minute)) {
 		tick := Tick[json.RawMessage]{s.Name, s.Next.UTC(), data}
-		a, err := args(s.Workflow, e.name, tick, Options{ID: "cron:" + e.name + ":" + s.Name + ":" + s.Next.UTC().Format(time.RFC3339)}, nil)
+		a, err := request(s.Workflow, e.name, tick, Options{ID: "cron:" + e.name + ":" + s.Name + ":" + s.Next.UTC().Format(time.RFC3339)})
 		if err != nil {
 			return err
 		}
-		if err = insert(ctx, tx, a); err != nil {
+		if err = insert(ctx, tx, a.params(nil)); err != nil {
 			return err
 		}
 	}

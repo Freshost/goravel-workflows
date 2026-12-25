@@ -38,8 +38,8 @@ type handler func(*Context, json.RawMessage) (any, error)
 
 // Configure limits before serving. Limits apply across all workers of this queue.
 type Engine struct {
-	base             context.Context
-	db               *sql.DB
+	base context.Context
+	Store
 	queues           queue.Queue
 	connection, name string
 	handlers         map[string]handler
@@ -48,9 +48,17 @@ type Engine struct {
 }
 
 func New(db *sql.DB, queues queue.Queue, connection, name string) (*Engine, error) {
-	if db == nil || queues == nil || connection == "" || name == "" {
+	if db == nil {
+		return nil, errors.New("database required")
+	}
+	return NewWithStore(NewPostgresStore(db, name), queues, connection)
+}
+
+func NewWithStore(store Store, queues queue.Queue, connection string) (*Engine, error) {
+	if store == nil || queues == nil || connection == "" || store.QueueName() == "" {
 		return nil, errors.New("database, queue, connection and queue name required")
 	}
+	name := store.QueueName()
 	driver, err := queues.Connection(connection)
 	if err != nil {
 		return nil, err
@@ -58,12 +66,12 @@ func New(db *sql.DB, queues queue.Queue, connection, name string) (*Engine, erro
 	if driver.Driver() == queue.DriverSync {
 		return nil, errors.New("workflows require an asynchronous queue")
 	}
-	e := &Engine{base: context.Background(), db: db, queues: queues, connection: connection, name: name, handlers: make(map[string]handler), lease: 30 * time.Second}
+	e := &Engine{base: context.Background(), Store: store, queues: queues, connection: connection, name: name, handlers: make(map[string]handler), lease: 30 * time.Second}
 	queues.Register([]queue.Job{wake{e}})
 	return e, nil
 }
 
-func (e *Engine) Migrate(ctx context.Context) error {
+func (e *PostgresStore) Migrate(ctx context.Context) error {
 	_, err := e.db.ExecContext(ctx, schema)
 	return err
 }
@@ -98,21 +106,21 @@ func bindPostgres(s string) string {
 	return s
 }
 
-func args(name, defaultQueue string, in any, o Options, parent any) ([]any, error) {
+func request(name, defaultQueue string, in any, o Options) (Request, error) {
 	if o.ID == "" || name == "" {
-		return nil, errors.New("workflow name and ID required")
+		return Request{}, errors.New("workflow name and ID required")
 	}
 	if o.Queue == "" {
 		o.Queue = defaultQueue
 	}
 	raw, err := json.Marshal(in)
-	return []any{o.ID, name, o.Queue, o.Partition, o.Priority, string(raw), parent}, err
+	return Request{o, name, raw}, err
 }
 
 func (d Definition[I, O]) Start(ctx context.Context, e *Engine, in I, o Options) (Handle[O], error) {
-	a, err := args(d.Name, e.name, in, o, nil)
+	a, err := request(d.Name, e.name, in, o)
 	if err == nil {
-		err = insert(ctx, e.db, a)
+		err = e.Create(ctx, a)
 	}
 	if err != nil {
 		return Handle[O]{}, err
@@ -121,21 +129,28 @@ func (d Definition[I, O]) Start(ctx context.Context, e *Engine, in I, o Options)
 }
 
 func (d Definition[I, O]) EnqueueInTransaction(e *Engine, tx orm.Query, in I, o Options) (Handle[O], error) {
-	if tx == nil || !tx.InTransaction() || !strings.EqualFold(tx.Driver(), "postgresql") && !strings.EqualFold(tx.Driver(), "postgres") {
-		return Handle[O]{}, errors.New("active PostgreSQL transaction required")
-	}
-	a, err := args(d.Name, e.name, in, o, nil)
+	a, err := request(d.Name, e.name, in, o)
 	if err != nil {
 		return Handle[O]{}, err
 	}
-	result, err := tx.Exec(insertRun, a...)
-	if err != nil {
+	if err = e.CreateTx(tx, a); err != nil {
 		return Handle[O]{}, err
-	}
-	if result.RowsAffected != 1 {
-		return Handle[O]{}, ErrConflict
 	}
 	return Lookup[O](e, o.ID), nil
+}
+
+func (e *PostgresStore) CreateTx(tx orm.Query, a Request) error {
+	if tx == nil || !tx.InTransaction() || !strings.EqualFold(tx.Driver(), "postgresql") && !strings.EqualFold(tx.Driver(), "postgres") {
+		return errors.New("active PostgreSQL transaction required")
+	}
+	result, err := tx.Exec(insertRun, a.params(nil)...)
+	if err != nil {
+		return err
+	}
+	if result.RowsAffected != 1 {
+		return ErrConflict
+	}
+	return nil
 }
 
 type executor interface {
@@ -156,17 +171,14 @@ func insert(ctx context.Context, db executor, a []any) error {
 
 func Lookup[O any](e *Engine, id string) Handle[O] { return Handle[O]{id, e} }
 func (e *Engine) Status(ctx context.Context, id string) (string, error) {
-	var state string
-	err := e.db.QueryRowContext(ctx, "SELECT status FROM gw_runs WHERE id=$1", id).Scan(&state)
+	state, _, err := e.Read(ctx, id, "")
 	return state, err
 }
 
 func (h Handle[O]) Result(ctx context.Context) (O, error) {
 	var out O
 	for {
-		var status string
-		var data []byte
-		err := h.engine.db.QueryRowContext(ctx, "SELECT status,output FROM gw_runs WHERE id=$1", h.ID).Scan(&status, &data)
+		status, data, err := h.engine.Read(ctx, h.ID, "")
 		if err != nil {
 			return out, err
 		}

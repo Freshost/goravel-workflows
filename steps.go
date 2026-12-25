@@ -11,7 +11,7 @@ type Context struct {
 	context.Context
 	ID      string
 	e       *Engine
-	gen     int64
+	lease   Lease
 	seen    map[string]bool
 	journal map[string]record
 }
@@ -48,22 +48,22 @@ func (c *Context) execute(fn handler, input []byte) (err error) {
 		switch v := recover().(type) {
 		case nil:
 		case pause:
-			err = c.suspend(v)
+			err = c.lease.Suspend(c, v.at, v.topic, c.cursor(v.topic))
 		case abort:
 			err = v.err
 		default:
-			err = c.update(c, "status='failed',lease_until=NULL")
+			err = c.lease.Finish(c, nil, false)
 		}
 	}()
 	out, runErr := fn(c, input)
 	if runErr != nil {
-		return c.update(c, "status='failed',lease_until=NULL")
+		return c.lease.Finish(c, nil, false)
 	}
 	data, err := json.Marshal(out)
 	if err != nil {
-		return c.update(c, "status='failed',lease_until=NULL")
+		return c.lease.Finish(c, nil, false)
 	}
-	return c.update(c, "status='completed',output=$3::jsonb,lease_until=NULL", string(data))
+	return c.lease.Finish(c, data, true)
 }
 
 func (c *Context) begin(key, kind string) record {
@@ -81,7 +81,7 @@ func (c *Context) save(key string, r record) {
 	c.journal[key] = r
 	b, err := json.Marshal(c.journal)
 	must(err)
-	must(c.update(c, "journal=$3::jsonb", string(b)))
+	must(c.lease.Checkpoint(c, b))
 }
 
 func decode[T any](r record) (out T, err error) {
@@ -111,7 +111,7 @@ func Step[T any](c *Context, key string, p Retry, fn func(context.Context) (T, e
 	}
 	// Fence the external call before executing it. External services still need
 	// an idempotency key for the gap between a side effect and its checkpoint.
-	must(c.update(c, "lease_until=clock_timestamp()+$3*interval '1 millisecond'", c.e.lease.Milliseconds()))
+	must(c.lease.Renew(c, c.e.lease))
 	out, err := fn(c)
 	must(c.Err())
 	r.Attempts++

@@ -8,31 +8,31 @@ import (
 	"time"
 )
 
-func (c *Context) lock(tx *sql.Tx) error {
+func (l *pgLease) lock(ctx context.Context, tx *sql.Tx) error {
 	var ok bool
-	return tx.QueryRowContext(c, "SELECT true FROM gw_runs WHERE id=$1 AND generation=$2 AND status='running' AND lease_until>clock_timestamp() FOR UPDATE", c.ID, c.gen).Scan(&ok)
+	return tx.QueryRowContext(ctx, "SELECT true FROM gw_runs WHERE id=$1 AND generation=$2 AND status='running' AND lease_until>clock_timestamp() FOR UPDATE", l.id, l.gen).Scan(&ok)
 }
 
 // Lock the same row as Signal before rechecking the inbox. This closes the
 // race between reading an empty inbox and committing a wait.
-func (c *Context) suspend(p pause) error {
-	tx, err := c.e.db.BeginTx(c, nil)
+func (l *pgLease) Suspend(ctx context.Context, at time.Time, topic string, seq int64) error {
+	tx, err := l.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if err = c.lock(tx); err != nil {
+	if err = l.lock(ctx, tx); err != nil {
 		return err
 	}
-	if p.topic != "" {
-		_, _, err = c.inbox(tx, p.topic, p.at)
+	if topic != "" {
+		_, _, err = l.inbox(ctx, tx, topic, seq, at)
 		if err == nil {
-			p.at = time.Now()
+			at = time.Now()
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
 	}
-	_, err = tx.ExecContext(c, "UPDATE gw_runs SET status='waiting',due=$2,dispatch_after=$2,wait_topic=$3,lease_until=NULL WHERE id=$1", c.ID, p.at, p.topic)
+	_, err = tx.ExecContext(ctx, "UPDATE gw_runs SET status='waiting',due=$2,dispatch_after=$2,wait_topic=$3,lease_until=NULL WHERE id=$1", l.id, at, topic)
 	if err != nil {
 		return err
 	}
@@ -43,19 +43,25 @@ type reader interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
-func (c *Context) inbox(db reader, topic string, until time.Time) (int64, []byte, error) {
+func (c *Context) cursor(topic string) int64 {
 	var seq int64
 	for _, r := range c.journal {
 		if r.Kind == "signal:"+topic {
 			seq = max(seq, r.Signal)
 		}
 	}
+	return seq
+}
+func (l *pgLease) Receive(ctx context.Context, topic string, seq int64, until time.Time) (int64, []byte, error) {
+	return l.inbox(ctx, l.db, topic, seq, until)
+}
+func (l *pgLease) inbox(ctx context.Context, db reader, topic string, seq int64, until time.Time) (int64, []byte, error) {
 	var data []byte
-	err := db.QueryRowContext(c, "SELECT seq,payload FROM gw_signals WHERE run_id=$1 AND topic=$2 AND seq>$3 AND received<=$4 ORDER BY seq LIMIT 1", c.ID, topic, seq, until).Scan(&seq, &data)
+	err := db.QueryRowContext(ctx, "SELECT seq,payload FROM gw_signals WHERE run_id=$1 AND topic=$2 AND seq>$3 AND received<=$4 ORDER BY seq LIMIT 1", l.id, topic, seq, until).Scan(&seq, &data)
 	return seq, data, err
 }
 
-func (e *Engine) Signal(ctx context.Context, id, topic, key string, value any) error {
+func (e *PostgresStore) Signal(ctx context.Context, id, topic, key string, value any) error {
 	if topic == "" || key == "" {
 		return errors.New("signal topic and idempotency key required")
 	}
@@ -110,7 +116,7 @@ func WaitForSignal[T any](c *Context, key, topic string, timeout time.Duration) 
 		}
 		c.save(key, r)
 	}
-	seq, data, err := c.inbox(c.e.db, topic, r.Until)
+	seq, data, err := c.lease.Receive(c, topic, c.cursor(topic), r.Until)
 	if errors.Is(err, sql.ErrNoRows) {
 		if time.Now().Before(r.Until) {
 			panic(pause{r.Until, topic})
@@ -126,20 +132,30 @@ func WaitForSignal[T any](c *Context, key, topic string, timeout time.Duration) 
 
 // Child starts once, even when the parent replays before the first join.
 func (d Definition[I, O]) Child(c *Context, in I, o Options) (Handle[O], error) {
-	a, err := args(d.Name, c.e.name, in, o, c.ID)
+	a, err := request(d.Name, c.e.name, in, o)
 	if err != nil {
 		return Handle[O]{}, err
 	}
-	tx, err := c.e.db.BeginTx(c, nil)
-	must(err)
-	defer tx.Rollback()
-	must(c.lock(tx))
-	if err = insert(c, tx, a); errors.Is(err, ErrConflict) {
+	if err = c.lease.Child(c, a); errors.Is(err, ErrConflict) {
 		return Handle[O]{}, err
 	}
 	must(err)
-	must(tx.Commit())
 	return Lookup[O](c.e, o.ID), nil
+}
+
+func (l *pgLease) Child(ctx context.Context, r Request) error {
+	tx, err := l.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = l.lock(ctx, tx); err != nil {
+		return err
+	}
+	if err = insert(ctx, tx, r.params(l.id)); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (h Handle[O]) Await(c *Context, key string, timeout time.Duration) (O, error) {
@@ -151,9 +167,8 @@ func (h Handle[O]) Await(c *Context, key string, timeout time.Duration) (O, erro
 		r.Until = time.Now().Add(timeout)
 		c.save(key, r)
 	}
-	var state string
-	var data []byte
-	must(c.e.db.QueryRowContext(c, "SELECT status,output FROM gw_runs WHERE id=$1 AND parent=$2", h.ID, c.ID).Scan(&state, &data))
+	state, data, err := c.e.Read(c, h.ID, c.ID)
+	must(err)
 	switch state {
 	case "completed":
 		r.Data = data
@@ -178,7 +193,7 @@ func (h Handle[O]) Await(c *Context, key string, timeout time.Duration) (O, erro
 
 // Lock each generation of the tree before discovering its children. A racing
 // child insertion must hold its parent's row lock and cannot escape cancellation.
-func (e *Engine) Cancel(ctx context.Context, id string, children bool) error {
+func (e *PostgresStore) Cancel(ctx context.Context, id string, children bool) error {
 	tx, err := e.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
