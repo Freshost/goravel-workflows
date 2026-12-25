@@ -10,6 +10,9 @@ import (
 	"time"
 
 	"github.com/goravel/framework/contracts/queue"
+	contracts "github.com/goravel/framework/contracts/schedule"
+	"github.com/goravel/framework/log"
+	"github.com/goravel/framework/schedule"
 )
 
 type wake struct{ e *Engine }
@@ -81,19 +84,36 @@ func (e *Engine) Dispatch(ctx context.Context) error {
 	return failure
 }
 
+// RunDispatcher owns its Goravel scheduler so stopping a worker never stops
+// unrelated application tasks or leaves callbacks behind on restart.
 func (e *Engine) RunDispatcher(ctx context.Context) error {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for {
+	dispatch := func() {
 		if err := e.Dispatch(ctx); err != nil && ctx.Err() == nil {
 			slog.Error("workflow dispatch failed", "queue", e.name, "error_type", fmt.Sprintf("%T", err))
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-		}
 	}
+	dispatch()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	logger := &log.Application{Writer: log.NewWriter(ctx, slog.Default())}
+	scheduler := schedule.NewApplication(nil, nil, logger, false)
+	stopped := make(chan error, 1)
+	event := scheduler.Call(func() {
+		if ctx.Err() != nil {
+			// Shutdown waits for callbacks, including this one.
+			go func() { stopped <- scheduler.Shutdown() }()
+			return
+		}
+		dispatch()
+	}).EverySecond().SkipIfStillRunning().Name("workflows.dispatch." + e.name)
+	scheduler.Register([]contracts.Event{event})
+	scheduler.Run()
+	if err := <-stopped; err != nil {
+		return err
+	}
+	return ctx.Err()
 }
 
 func (e *PostgresStore) Claim(ctx context.Context, id string, limit int, lease time.Duration) (*Claim, error) {

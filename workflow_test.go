@@ -273,7 +273,17 @@ func TestNativeWorker(t *testing.T) {
 			}))
 			h, err := d.Start(ctx, e, 42, Options{ID: "native"})
 			require.NoError(t, err)
-			require.NoError(t, e.Dispatch(ctx))
+			dispatcher := make(chan error, 1)
+			go func() { dispatcher <- e.RunDispatcher(ctx) }()
+			defer func() {
+				stop()
+				select {
+				case err := <-dispatcher:
+					require.ErrorIs(t, err, context.Canceled)
+				case <-time.After(3 * time.Second):
+					t.Fatal("dispatcher did not stop")
+				}
+			}()
 			worker := e.Worker()
 			done := make(chan error, 1)
 			go func() { done <- worker.Run() }()
@@ -286,9 +296,6 @@ func TestNativeWorker(t *testing.T) {
 			}
 			defer func() { require.NoError(t, worker.Shutdown()); require.NoError(t, <-done) }()
 			require.Eventually(t, func() bool {
-				if err := e.Dispatch(ctx); err != nil {
-					return false
-				}
 				state, err := e.Status(ctx, h.ID)
 				return err == nil && state == "completed"
 			}, 10*time.Second, 50*time.Millisecond)

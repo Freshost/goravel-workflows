@@ -10,6 +10,8 @@ Use one engine per queue. With the service provider, resolve the singleton durin
 
 Use a stable operation ID for each logical run. Submitting the same input, name, queue, priority, partition and parent under the same ID is idempotent. A mismatch returns `ErrConflict`. For a business write, call `EnqueueInTransaction` in the same PostgreSQL database and schema and propagate any error to roll back. Returning from the call does not imply a commit. A separate connection cannot observe the pending dispatch until commit.
 
+`RunDispatcher` checks once at startup and registers a Goravel Task Scheduling callback with `EverySecond().SkipIfStillRunning()`. Each dispatcher owns its scheduler. Cancelling its context stops it on the next tick after any active dispatch returns. No additional `schedule:run` process is required. PostgreSQL coordinates delivery across processes and stores dynamic schedules.
+
 An eligible row doubles as the outbox. The dispatcher reserves a 30-second publication window, then publishes outside the transaction. An unclaimed run becomes eligible again. An executing worker renews its 30-second lease every ten seconds. An expired or superseded worker cannot save a checkpoint. PostgreSQL remains authoritative on failed acknowledgements. Goravel's database queue may retain abandoned reservations after process death. Monitor queue storage separately.
 
 An empty partition permits independent runs. In each nonempty partition, the lowest numeric priority wins among queued runs, with sequence as the tie-breaker. A started run retains its partition through waits and retries. Serialize related producers if concurrent uncommitted changes must have a defined order. Never wait for a child queued behind its parent in the same partition.
