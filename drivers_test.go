@@ -41,7 +41,7 @@ func fixture(t *testing.T) (orm.Orm, q.Queue, *nats.Conn) {
 	require.NoError(t, err)
 	pool, err := store.DB()
 	require.NoError(t, err)
-	t.Cleanup(func() { pool.Close() })
+	// Goravel owns and reuses the process-wide pool across test applications.
 	_, err = pool.Exec("CREATE TABLE IF NOT EXISTS jobs(id bigserial primary key,queue text,payload text,attempts int NOT NULL DEFAULT 0,reserved_at timestamp,available_at timestamp,created_at timestamp); TRUNCATE jobs")
 	require.NoError(t, err)
 	nc, err := nats.Connect(nats.DefaultURL)
