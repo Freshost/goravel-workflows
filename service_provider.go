@@ -2,63 +2,56 @@ package workflows
 
 import (
 	"context"
-	"errors"
 	"fmt"
+
 	"github.com/goravel/framework/contracts/binding"
 	"github.com/goravel/framework/contracts/console"
-	"github.com/goravel/framework/contracts/console/command"
 	"github.com/goravel/framework/contracts/foundation"
 	"github.com/goravel/framework/contracts/queue"
+
+	"github.com/freshost/goravel-workflows/commands"
 )
 
-const Binding = "freshost.workflows"
+const (
+	Binding     = "freshost.workflows"
+	PackageName = "github.com/freshost/goravel-workflows"
+)
+
+var App foundation.Application
 
 type ServiceProvider struct{}
 
 func (*ServiceProvider) Relationship() binding.Relationship {
 	return binding.Relationship{Bindings: []string{Binding}, Dependencies: []string{binding.Config, binding.Orm, binding.Queue}}
 }
-
 func (*ServiceProvider) Register(app foundation.Application) {
-	app.Singleton(Binding, func(app foundation.Application) (any, error) {
-		cfg := app.MakeConfig()
-		conn := cfg.GetString("workflows.connection", cfg.GetString("queue.default"))
-		name := cfg.GetString("workflows.queue", cfg.GetString("queue.connections."+conn+".queue", "default"))
-		store := app.MakeOrm()
-		if store == nil {
-			return nil, errors.New("Goravel ORM required")
-		}
-		db, err := store.DB()
-		if err != nil {
-			return nil, err
-		}
-		e, err := New(db, app.MakeQueue(), conn, name)
-		if err != nil {
-			return nil, err
-		}
-		e.base = app.Context()
-		e.Limit = cfg.GetInt("workflows.limit", 0)
-		if e.Limit < 0 {
-			return nil, errors.New("negative concurrency limit")
-		}
-		if cfg.GetBool("workflows.auto_migrate", false) {
-			if err = e.Migrate(e.base); err != nil {
-				return nil, err
-			}
-		}
-		return e, nil
-	})
+	App = app
+	app.Singleton(Binding, func(app foundation.Application) (any, error) { return newEngine(app) })
 }
 
 func (*ServiceProvider) Boot(app foundation.Application) {
+	app.Publishes(PackageName, map[string]string{
+		"setup/config/workflows.go": app.ConfigPath("workflows.go"),
+	})
+	run := func(fn func(*Engine, context.Context) error) func(console.Context) error {
+		return func(ctx console.Context) error {
+			e, err := Resolve(app)
+			if err != nil {
+				return err
+			}
+			return fn(e, ctx)
+		}
+	}
 	app.Commands([]console.Command{
-		&artisan{app, "workflows:migrate", "Create workflow tables on the default PostgreSQL connection"},
-		&artisan{app, "workflows:dispatch", "Publish due workflows and advance schedules"},
+		commands.NewMigrate(run((*Engine).Migrate)),
+		commands.NewDispatch(run((*Engine).RunDispatcher)),
 	})
 }
-func (*ServiceProvider) Runners(app foundation.Application) []foundation.Runner { return nil }
 
 func Resolve(app foundation.Application) (*Engine, error) {
+	if app == nil {
+		return nil, ErrNotRegistered
+	}
 	value, err := app.Make(Binding)
 	if err != nil {
 		return nil, err
@@ -70,26 +63,6 @@ func Resolve(app foundation.Application) (*Engine, error) {
 	return e, nil
 }
 
-type artisan struct {
-	app                    foundation.Application
-	signature, description string
-}
-
-func (a *artisan) Signature() string      { return a.signature }
-func (a *artisan) Description() string    { return a.description }
-func (a *artisan) Extend() command.Extend { return command.Extend{} }
-func (a *artisan) Handle(ctx console.Context) error {
-	e, err := Resolve(a.app)
-	if err != nil {
-		return err
-	}
-	if a.signature == "workflows:migrate" {
-		return e.Migrate(ctx)
-	}
-	return e.RunDispatcher(ctx)
-}
-
-// Worker is the native Goravel worker. The application owns Run and Shutdown.
 func (e *Engine) Worker() queue.Worker {
 	return e.queues.Worker(queue.Args{Connection: e.connection, Queue: e.name, Tries: 1})
 }

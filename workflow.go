@@ -18,17 +18,6 @@ import (
 //go:embed schema.sql
 var schema string
 
-var (
-	ErrConflict  = errors.New("workflow identity reused with different parameters")
-	ErrFailed    = errors.New("workflow failed")
-	ErrCancelled = errors.New("workflow cancelled")
-	ErrLostLease = errors.New("workflow lease lost")
-)
-
-type Options struct {
-	ID, Queue, Partition string
-	Priority             int64
-}
 type Definition[I, O any] struct{ Name string }
 type Handle[O any] struct {
 	ID     string
@@ -143,7 +132,7 @@ func (e *PostgresStore) CreateTx(tx orm.Query, a Request) error {
 	if tx == nil || !tx.InTransaction() || !strings.EqualFold(tx.Driver(), "postgresql") && !strings.EqualFold(tx.Driver(), "postgres") {
 		return errors.New("active PostgreSQL transaction required")
 	}
-	result, err := tx.Exec(insertRun, a.params(nil)...)
+	result, err := tx.Exec(insertRun, params(a, nil)...)
 	if err != nil {
 		return err
 	}

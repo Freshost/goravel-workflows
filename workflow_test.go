@@ -209,7 +209,7 @@ func TestCron(t *testing.T) {
 	e, _ := engine(t, "database")
 	ctx := t.Context()
 	s := Schedule{Name: "tenant.task", Workflow: "tick.v1", Expression: "0 8 * * *", Zone: "Europe/Prague", Input: json.RawMessage("42")}
-	next, err := s.next(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	next, err := nextOccurrence(s, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
 	require.NoError(t, err)
 	require.Equal(t, 7, next.Hour())
 	require.NoError(t, e.Schedule(ctx, s))

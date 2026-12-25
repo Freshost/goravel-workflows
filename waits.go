@@ -152,7 +152,7 @@ func (l *pgLease) Child(ctx context.Context, r Request) error {
 	if err = l.lock(ctx, tx); err != nil {
 		return err
 	}
-	if err = insert(ctx, tx, r.params(l.id)); err != nil {
+	if err = insert(ctx, tx, params(r, l.id)); err != nil {
 		return err
 	}
 	return tx.Commit()

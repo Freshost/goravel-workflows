@@ -13,18 +13,13 @@ import (
 
 var parser = cron.NewParser(cron.SecondOptional | cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow)
 
-type Schedule struct {
-	Name, Workflow, Expression, Zone string
-	Input                            json.RawMessage
-	Next                             time.Time
-}
 type Tick[T any] struct {
 	Name          string
 	ScheduledTime time.Time
 	Input         T
 }
 
-func (s Schedule) next(now time.Time) (time.Time, error) {
+func nextOccurrence(s Schedule, now time.Time) (time.Time, error) {
 	if strings.TrimSpace(s.Expression) == "" || s.Zone == "" || strings.ContainsAny(s.Zone, " \t\r\n") {
 		return time.Time{}, errors.New("cron and timezone required")
 	}
@@ -43,7 +38,7 @@ func (e *PostgresStore) Schedule(ctx context.Context, s Schedule) error {
 	if s.Name == "" || s.Workflow == "" {
 		return errors.New("schedule and workflow names required")
 	}
-	next, err := s.next(time.Now())
+	next, err := nextOccurrence(s, time.Now())
 	if err != nil {
 		return err
 	}
@@ -106,7 +101,7 @@ func (e *PostgresStore) fireOne(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	next, err := s.next(now)
+	next, err := nextOccurrence(s, now)
 	if err != nil {
 		return err
 	}
@@ -117,7 +112,7 @@ func (e *PostgresStore) fireOne(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if err = insert(ctx, tx, a.params(nil)); err != nil {
+		if err = insert(ctx, tx, params(a, nil)); err != nil {
 			return err
 		}
 	}
