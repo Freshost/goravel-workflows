@@ -37,7 +37,8 @@ func Providers() []foundation.ServiceProvider{return []foundation.ServiceProvide
 	require.Equal(t, config, read(target))
 	require.Contains(t, read(providers), `workflows "github.com/freshost/goravel-workflows"`)
 	run("uninstall")
-	require.NoFile(t, target)
+	_, err := os.Stat(target)
+	require.ErrorIs(t, err, os.ErrNotExist)
 	require.NotContains(t, read(providers), "goravel-workflows")
 	custom := config + "\n// Application settings\n"
 	require.NoError(t, os.WriteFile(target, []byte(custom), 0644))
