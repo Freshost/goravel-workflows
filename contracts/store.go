@@ -4,6 +4,7 @@ package contracts
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/goravel/framework/contracts/database/orm"
@@ -56,4 +57,25 @@ type Claim struct {
 	Lease
 	Workflow       string
 	Input, Journal []byte
+}
+
+var ErrConflict = errors.New("workflow identity reused with different parameters")
+
+var ErrLostLease = errors.New("workflow lease lost")
+
+type Tick[T any] struct {
+	Name          string
+	ScheduledTime time.Time
+	Input         T
+}
+
+func NewRequest(name, defaultQueue string, in any, o Options) (Request, error) {
+	if o.ID == "" || name == "" {
+		return Request{}, errors.New("workflow name and ID required")
+	}
+	if o.Queue == "" {
+		o.Queue = defaultQueue
+	}
+	raw, err := json.Marshal(in)
+	return Request{o, name, raw}, err
 }

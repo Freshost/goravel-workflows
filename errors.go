@@ -1,14 +1,18 @@
 package workflows
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/freshost/goravel-workflows/contracts"
+)
 
 var (
 	ErrNotRegistered = errors.New("register the workflows service provider first")
 	ErrMissingORM    = errors.New("Goravel ORM required")
 	ErrInvalidLimit  = errors.New("negative concurrency limit")
 
-	ErrConflict  = errors.New("workflow identity reused with different parameters")
+	ErrConflict  = contracts.ErrConflict
 	ErrFailed    = errors.New("workflow failed")
 	ErrCancelled = errors.New("workflow cancelled")
-	ErrLostLease = errors.New("workflow lease lost")
+	ErrLostLease = contracts.ErrLostLease
 )

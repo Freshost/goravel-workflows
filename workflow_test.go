@@ -45,6 +45,8 @@ func TestRecovery(t *testing.T) {
 		t.Run(conn, func(t *testing.T) {
 			ctx := t.Context()
 			e, store := engine(t, conn)
+			db, dbErr := store.DB()
+			require.NoError(t, dbErr)
 			d := Definition[int, int]{"approval.v1"}
 			o := Options{ID: "first"}
 			rollback := errors.New("rollback")
@@ -74,13 +76,13 @@ func TestRecovery(t *testing.T) {
 			}
 			require.NoError(t, d.Register(e, run))
 			deliver(t, e, true)
-			_, err = e.Store.(*PostgresStore).db.Exec("UPDATE gw_runs SET dispatch_after=now()")
+			_, err = db.Exec("UPDATE gw_runs SET dispatch_after=now()")
 			require.NoError(t, err)
 			deliver(t, e, false)
 			status, err := e.Status(ctx, h.ID)
 			require.NoError(t, err)
 			require.Equal(t, "waiting", status)
-			restarted, err := New(e.Store.(*PostgresStore).db, e.queues, conn, "tasks")
+			restarted, err := New(db, e.queues, conn, "tasks")
 			require.NoError(t, err)
 			require.NoError(t, d.Register(restarted, run))
 			for range 2 {
@@ -136,7 +138,9 @@ func TestPartitionRetryAndFailure(t *testing.T) {
 
 func TestFenceAndLimit(t *testing.T) {
 	ctx := t.Context()
-	e, _ := engine(t, "database")
+	e, store := engine(t, "database")
+	db, dbErr := store.DB()
+	require.NoError(t, dbErr)
 	e.Limit = 1
 	d := Definition[int, int]{"sum.v1"}
 	var calls atomic.Int32
@@ -150,7 +154,7 @@ func TestFenceAndLimit(t *testing.T) {
 	require.NoError(t, e.Resume(ctx, "a"))
 	require.NoError(t, e.Resume(ctx, "b"))
 	require.Zero(t, calls.Load())
-	_, err = e.Store.(*PostgresStore).db.Exec("UPDATE gw_runs SET lease_until=now() WHERE id='a'")
+	_, err = db.Exec("UPDATE gw_runs SET lease_until=now() WHERE id='a'")
 	require.NoError(t, err)
 	require.NoError(t, e.Resume(ctx, "a"))
 	require.ErrorIs(t, stale.Finish(ctx, nil, false), ErrLostLease)
@@ -160,7 +164,9 @@ func TestFenceAndLimit(t *testing.T) {
 
 func TestChildrenAndCancellation(t *testing.T) {
 	ctx := t.Context()
-	e, _ := engine(t, "database")
+	e, store := engine(t, "database")
+	db, dbErr := store.DB()
+	require.NoError(t, dbErr)
 	d := Definition[int, int]{"tree.v1"}
 	require.NoError(t, d.Register(e, func(c *Context, n int) (int, error) {
 		if n != 0 {
@@ -195,7 +201,7 @@ func TestChildrenAndCancellation(t *testing.T) {
 	for _, id := range []string{"parenta", "parentb"} {
 		require.NoError(t, e.Resume(ctx, id))
 	}
-	_, err := e.Store.(*PostgresStore).db.Exec("UPDATE gw_runs SET due=now() WHERE id='parent'")
+	_, err := db.Exec("UPDATE gw_runs SET due=now() WHERE id='parent'")
 	require.NoError(t, err)
 	require.NoError(t, e.Resume(ctx, "parent"))
 	wait, stop := context.WithTimeout(ctx, time.Second)
@@ -206,46 +212,50 @@ func TestChildrenAndCancellation(t *testing.T) {
 }
 
 func TestCron(t *testing.T) {
-	e, _ := engine(t, "database")
+	e, store := engine(t, "database")
+	db, dbErr := store.DB()
+	require.NoError(t, dbErr)
 	ctx := t.Context()
 	s := Schedule{Name: "tenant.task", Workflow: "tick.v1", Expression: "0 8 * * *", Zone: "Europe/Prague", Input: json.RawMessage("42")}
-	next, err := nextOccurrence(s, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
-	require.NoError(t, err)
-	require.Equal(t, 7, next.Hour())
 	require.NoError(t, e.Schedule(ctx, s))
 	list, err := e.Schedules(ctx, "tenant.")
 	require.NoError(t, err)
 	require.Len(t, list, 1)
-	_, err = e.Store.(*PostgresStore).db.Exec("UPDATE gw_schedules SET next_at=now()-interval '2 hours'")
+	_, err = db.Exec("UPDATE gw_schedules SET next_at=now()-interval '2 hours'")
 	require.NoError(t, err)
-	require.NoError(t, e.Store.(*PostgresStore).fire(ctx))
+	_, err = e.Due(ctx)
+	require.NoError(t, err)
 	var count int
-	require.NoError(t, e.Store.(*PostgresStore).db.QueryRow("SELECT count(*) FROM gw_runs").Scan(&count))
+	require.NoError(t, db.QueryRow("SELECT count(*) FROM gw_runs").Scan(&count))
 	require.Zero(t, count)
-	_, err = e.Store.(*PostgresStore).db.Exec("UPDATE gw_schedules SET next_at=date_trunc('minute',now())")
+	_, err = db.Exec("UPDATE gw_schedules SET next_at=date_trunc('minute',now())")
 	require.NoError(t, err)
-	require.NoError(t, e.Store.(*PostgresStore).fire(ctx))
-	require.NoError(t, e.Store.(*PostgresStore).fire(ctx))
-	require.NoError(t, e.Store.(*PostgresStore).db.QueryRow("SELECT count(*) FROM gw_runs").Scan(&count))
+	_, err = e.Due(ctx)
+	require.NoError(t, err)
+	_, err = e.Due(ctx)
+	require.NoError(t, err)
+	require.NoError(t, db.QueryRow("SELECT count(*) FROM gw_runs").Scan(&count))
 	require.Equal(t, 1, count)
 	require.NoError(t, e.Unschedule(ctx, s.Name))
 }
 
 func TestDisconnectedPublisher(t *testing.T) {
 	ctx := t.Context()
-	e, _ := engine(t, "nats")
+	e, store := engine(t, "nats")
+	db, dbErr := store.DB()
+	require.NoError(t, dbErr)
 	d := Definition[int, int]{"outage.v1"}
 	_, err := d.Start(ctx, e, 1, Options{ID: "outage"})
 	require.NoError(t, err)
 	_, broken, nc := fixture(t)
 	nc.Close()
-	offline, err := New(e.Store.(*PostgresStore).db, broken, "nats", "tasks")
+	offline, err := New(db, broken, "nats", "tasks")
 	require.NoError(t, err)
 	require.Error(t, offline.Dispatch(ctx))
 	state, err := e.Status(ctx, "outage")
 	require.NoError(t, err)
 	require.Equal(t, "ready", state)
-	_, err = e.Store.(*PostgresStore).db.Exec("UPDATE gw_runs SET dispatch_after=now()")
+	_, err = db.Exec("UPDATE gw_runs SET dispatch_after=now()")
 	require.NoError(t, err)
 	require.NoError(t, d.Register(e, func(c *Context, n int) (int, error) { return n, nil }))
 	deliver(t, e, false)

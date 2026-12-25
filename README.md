@@ -2,6 +2,13 @@
 
 Replayable Go workflows for Goravel 1.18 with PostgreSQL and native asynchronous queue drivers. The worker receives a run ID. PostgreSQL owns the input, outcome, step journal, timers and pending deliveries.
 
+## Structure
+
+- The root package defines workflows, steps, waits, queue workers and the Goravel service provider.
+- [contracts](contracts) defines the store and lease interfaces shared by drivers.
+- [drivers/postgres](drivers/postgres) implements persistence and embeds its [migrations](drivers/postgres/migrations).
+- [commands](commands), [facades](facades) and [setup](setup) provide Artisan commands, engine resolution and installation.
+
 ## Setup
 
 In a Goravel 1.18 application with Go 1.26 and the standard bootstrap layout, run:

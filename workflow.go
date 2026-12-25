@@ -4,19 +4,14 @@ package workflows
 import (
 	"context"
 	"database/sql"
-	_ "embed"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"strings"
 	"time"
 
+	"github.com/freshost/goravel-workflows/contracts"
 	"github.com/goravel/framework/contracts/database/orm"
 	"github.com/goravel/framework/contracts/queue"
 )
-
-//go:embed schema.sql
-var schema string
 
 type Definition[I, O any] struct{ Name string }
 type Handle[O any] struct {
@@ -60,11 +55,6 @@ func NewWithStore(store Store, queues queue.Queue, connection string) (*Engine, 
 	return e, nil
 }
 
-func (e *PostgresStore) Migrate(ctx context.Context) error {
-	_, err := e.db.ExecContext(ctx, schema)
-	return err
-}
-
 // Register is called once per versioned definition before consuming jobs.
 func (d Definition[I, O]) Register(e *Engine, fn func(*Context, I) (O, error)) error {
 	if d.Name == "" || e.handlers[d.Name] != nil || fn == nil {
@@ -80,34 +70,8 @@ func (d Definition[I, O]) Register(e *Engine, fn func(*Context, I) (O, error)) e
 	return nil
 }
 
-// The run doubles as the transactional outbox row until terminal completion.
-const insertRun = `INSERT INTO gw_runs(id,workflow,queue,partition_key,priority,input,parent)
- VALUES (?,?,?,?,?,?::jsonb,?)
- ON CONFLICT(id) DO UPDATE SET id=excluded.id WHERE
- (gw_runs.workflow,gw_runs.queue,gw_runs.partition_key,gw_runs.priority,gw_runs.input,gw_runs.parent)
- IS NOT DISTINCT FROM
- (excluded.workflow,excluded.queue,excluded.partition_key,excluded.priority,excluded.input,excluded.parent)`
-
-func bindPostgres(s string) string {
-	for i := 1; strings.Contains(s, "?"); i++ {
-		s = strings.Replace(s, "?", fmt.Sprintf("$%d", i), 1)
-	}
-	return s
-}
-
-func request(name, defaultQueue string, in any, o Options) (Request, error) {
-	if o.ID == "" || name == "" {
-		return Request{}, errors.New("workflow name and ID required")
-	}
-	if o.Queue == "" {
-		o.Queue = defaultQueue
-	}
-	raw, err := json.Marshal(in)
-	return Request{o, name, raw}, err
-}
-
 func (d Definition[I, O]) Start(ctx context.Context, e *Engine, in I, o Options) (Handle[O], error) {
-	a, err := request(d.Name, e.name, in, o)
+	a, err := contracts.NewRequest(d.Name, e.name, in, o)
 	if err == nil {
 		err = e.Create(ctx, a)
 	}
@@ -118,7 +82,7 @@ func (d Definition[I, O]) Start(ctx context.Context, e *Engine, in I, o Options)
 }
 
 func (d Definition[I, O]) EnqueueInTransaction(e *Engine, tx orm.Query, in I, o Options) (Handle[O], error) {
-	a, err := request(d.Name, e.name, in, o)
+	a, err := contracts.NewRequest(d.Name, e.name, in, o)
 	if err != nil {
 		return Handle[O]{}, err
 	}
@@ -126,36 +90,6 @@ func (d Definition[I, O]) EnqueueInTransaction(e *Engine, tx orm.Query, in I, o 
 		return Handle[O]{}, err
 	}
 	return Lookup[O](e, o.ID), nil
-}
-
-func (e *PostgresStore) CreateTx(tx orm.Query, a Request) error {
-	if tx == nil || !tx.InTransaction() || !strings.EqualFold(tx.Driver(), "postgresql") && !strings.EqualFold(tx.Driver(), "postgres") {
-		return errors.New("active PostgreSQL transaction required")
-	}
-	result, err := tx.Exec(insertRun, params(a, nil)...)
-	if err != nil {
-		return err
-	}
-	if result.RowsAffected != 1 {
-		return ErrConflict
-	}
-	return nil
-}
-
-type executor interface {
-	ExecContext(context.Context, string, ...any) (sql.Result, error)
-}
-
-func insert(ctx context.Context, db executor, a []any) error {
-	res, err := db.ExecContext(ctx, bindPostgres(insertRun), a...)
-	if err != nil {
-		return err
-	}
-	n, err := res.RowsAffected()
-	if err == nil && n != 1 {
-		return ErrConflict
-	}
-	return err
 }
 
 func Lookup[O any](e *Engine, id string) Handle[O] { return Handle[O]{id, e} }
