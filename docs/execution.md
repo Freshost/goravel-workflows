@@ -14,7 +14,7 @@ Use a stable operation ID for each logical run. Submitting the same input, name,
 
 An eligible row doubles as the outbox. The dispatcher reserves a 30-second publication window, then publishes outside the transaction. An unclaimed run becomes eligible again. An executing worker renews its 30-second lease every ten seconds. An expired or superseded worker cannot save a checkpoint. PostgreSQL remains authoritative on failed acknowledgements. Goravel's database queue may retain abandoned reservations after process death. Monitor queue storage separately.
 
-An empty partition permits independent runs. In each nonempty partition, the lowest numeric priority wins among queued runs, with sequence as the tie-breaker. A started run retains its partition through waits and retries. Serialize related producers if concurrent uncommitted changes must have a defined order. Never wait for a child queued behind its parent in the same partition.
+An empty partition permits independent runs. In each nonempty partition, the lowest numeric priority wins among queued runs, with sequence as the tie-breaker. A started run retains its partition through waits and retries. PostgreSQL rejects child creation in the same nonempty partition as its parent. Serialize related producers if concurrent uncommitted changes must have a defined order.
 
 ## Replay rules
 
@@ -37,7 +37,9 @@ Use `Sleep(c, key, duration)` and `WaitForSignal[T](c, key, topic, timeout)` to 
 
 ## Scheduling and retention
 
-Use `Schedule`, `Schedules(ctx, prefix)` and `Unschedule` on the target engine. A schedule uses a five- or six-field cron expression and IANA zone. The versioned handler accepts `models.Tick[T]` containing the schedule name, UTC scheduled time and typed input. Missed intervals are coalesced and ticks older than the current minute are skipped. Keep hosts synchronized.
+Use `Schedule`, `Schedules(ctx, prefix)` and `Unschedule` on the target engine. A schedule uses a five- or six-field cron expression and IANA zone. The versioned handler accepts `models.Tick[T]` containing the schedule name, UTC scheduled time and typed input. Missed intervals are coalesced and ticks older than the current minute are skipped. An invalid schedule is deferred for a minute and logged without blocking other ticks or ordinary deliveries. The original due time remains subject to the missed-tick policy. Keep hosts synchronized.
+
+Automatic compaction is disabled by default. Set `WORKFLOW_RETENTION_DAYS` to a positive number (up to 36500) in the published config or set `e.RetentionDays` before starting the dispatcher. Each dispatcher compacts one batch at startup and hourly. Older installations must add the new `retention_days` setting to their published configuration.
 
 The journal is stored as JSONB on each run. Keep inputs and results small and store large objects externally. Protect and back up the database, including recorded signals. No external side effect has an exactly-once guarantee.
 
@@ -65,10 +67,10 @@ Commands use the configured queue. Restrict command access to authorized operato
 ./artisan workflows:prune --days=30
 ```
 
-`status` reports the connection, driver, store, queue, ready/running/waiting/failed counts, expired leases and oldest overdue ready or waiting age in seconds. Expired leases are included in running. Sleeping timers are excluded from pending age. `health` returns an error on storage query failure, unresolved queue or job registration, or expired leases. These checks do not publish messages or verify live broker delivery. Applications can call `e.Snapshot(ctx)` directly.
+`status` reports the connection, driver, store, queue, ready/running/waiting/failed counts, expired leases and oldest overdue ready or waiting age in seconds. Expired leases are included in running. Sleeping timers are excluded from pending age. `health` returns an error on storage query failure, unresolved queue or job registration, or expired leases. For a live connection check, implement `contracts.BrokerHealth.CheckQueue(ctx, queue)` on the queue driver or set `e.BrokerHealth` during boot. The callback takes precedence and must respect the five-second context deadline. Probes should inspect the configured queue without consuming or publishing a job. Health reports an unavailable probe explicitly. A successful check alone cannot prove end-to-end delivery. Applications can call `e.Snapshot(ctx)` directly.
 
 `FailureCode` distinguishes handler errors, failed steps, exhausted transient retries, timeouts, cancelled dependencies, panics and output encoding errors. Check the step's `Failure` and `Attempts` for a failed step. Exception text and panic values are never included in these categories. Earlier runs can have an empty code.
 
-Retry accepts a failed root and reuses its ID, successful checkpoints, timers and consumed signals. It clears failed step entries, the handler retry counter and the failure code. Check external effects first. Retry cannot undo child runs or reset application records. Cancel includes descendants. Use domain commands whenever application state must change with the run.
+Retry refuses histories with failed child joins or timed-out waits. Reconcile those external effects before deliberately submitting a new run with a new ID. Retry accepts a failed root and reuses its ID, successful checkpoints, timers and consumed signals. It clears failed step entries, the handler retry counter and the failure code. Check external effects first. Retry cannot undo child runs or reset application records. Cancel includes descendants. Use domain commands whenever application state must change with the run.
 
 Prune compacts up to 500 old completed or cancelled runs per call. Repeat until the count reaches zero. It removes journals and signals while retaining the ID, input and outcome for deduplication and lookup. Failed runs remain available for retry. Compaction is irreversible and does not erase personal data from retained fields.

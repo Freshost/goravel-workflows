@@ -4,6 +4,8 @@ Run `./artisan workflows:migrate` before starting dispatchers and workers. The P
 
 For v0.1.2, stop old workers and dispatchers, run `workflows:migrate` and restart on the new version. Migration 003 adds `wait_child` and `failure_code`. Older dispatchers cannot detect a finished child for a new wait.
 
+Run `workflows:migrate` before starting v0.1.3. Migration 004 adds the retry timestamp for isolated schedule failures.
+
 ## Custom stores
 
 Pass a queue-scoped [contracts.Store](../contracts/store.go) to `workflow.NewWithStore(store, app.MakeQueue(), connection)`. Changing only the Goravel queue driver needs no custom store. Implement these invariants using [PostgreSQL](../drivers/postgres) as a reference.
