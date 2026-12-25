@@ -20,7 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func fixture(t *testing.T) (orm.Orm, q.Queue) {
+func fixture(t *testing.T) (orm.Orm, q.Queue, *nats.Conn) {
 	t.Helper()
 	if os.Getenv("WORKFLOWS_INTEGRATION") != "1" {
 		t.Skip("requires disposable PostgreSQL and JetStream")
@@ -59,7 +59,7 @@ func fixture(t *testing.T) (orm.Orm, q.Queue) {
 		"database": map[string]any{"driver": "database", "connection": "pg", "queue": "tasks"},
 		"nats":     map[string]any{"driver": "custom", "via": func() (q.Driver, error) { return goravelnats.NewQueue(js, "TEST", "test", jobs), nil }},
 	}})
-	return store, queue.NewApplication(queue.NewConfig(c), cacheApp, database, jobs, json.New(), nil)
+	return store, queue.NewApplication(queue.NewConfig(c), cacheApp, database, jobs, json.New(), nil), nc
 }
 
 type probe struct{}
@@ -68,7 +68,7 @@ func (probe) Signature() string   { return "probe" }
 func (probe) Handle(...any) error { return nil }
 
 func TestQueueDrivers(t *testing.T) {
-	_, app := fixture(t)
+	_, app, _ := fixture(t)
 	app.Register([]q.Job{probe{}})
 	for _, name := range []string{"database", "nats"} {
 		d, err := app.Connection(name)

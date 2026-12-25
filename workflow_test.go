@@ -15,7 +15,7 @@ import (
 
 func engine(t *testing.T, connection string) (*Engine, orm.Orm) {
 	t.Helper()
-	store, queue := fixture(t)
+	store, queue, _ := fixture(t)
 	pool, err := store.DB()
 	require.NoError(t, err)
 	e, err := New(pool, queue, connection, "tasks")
@@ -229,4 +229,72 @@ func TestCron(t *testing.T) {
 	require.NoError(t, e.db.QueryRow("SELECT count(*) FROM gw_runs").Scan(&count))
 	require.Equal(t, 1, count)
 	require.NoError(t, e.Unschedule(ctx, s.Name))
+}
+
+func TestDisconnectedPublisher(t *testing.T) {
+	ctx := t.Context()
+	e, _ := engine(t, "nats")
+	d := Definition[int, int]{"outage.v1"}
+	_, err := d.Start(ctx, e, 1, Options{ID: "outage"})
+	require.NoError(t, err)
+	_, broken, nc := fixture(t)
+	nc.Close()
+	offline, err := New(e.db, broken, "nats", "tasks")
+	require.NoError(t, err)
+	require.Error(t, offline.Dispatch(ctx))
+	state, err := e.Status(ctx, "outage")
+	require.NoError(t, err)
+	require.Equal(t, "ready", state)
+	_, err = e.db.Exec("UPDATE gw_runs SET dispatch_after=now()")
+	require.NoError(t, err)
+	require.NoError(t, d.Register(e, func(c *Context, n int) (int, error) { return n, nil }))
+	deliver(t, e, false)
+	state, err = e.Status(ctx, "outage")
+	require.NoError(t, err)
+	require.Equal(t, "completed", state)
+}
+
+func TestNativeWorker(t *testing.T) {
+	for _, conn := range []string{"database", "nats"} {
+		t.Run(conn, func(t *testing.T) {
+			ctx, stop := context.WithTimeout(t.Context(), 12*time.Second)
+			defer stop()
+			e, _ := engine(t, conn)
+			d := Definition[int, int]{"timer.v1"}
+			started := make(chan struct{}, 2)
+			require.NoError(t, d.Register(e, func(c *Context, n int) (int, error) {
+				started <- struct{}{}
+				Sleep(c, "brief", 100*time.Millisecond)
+				_, err := WaitForSignal[string](c, "deadline", "missing", 100*time.Millisecond)
+				if errors.Is(err, context.DeadlineExceeded) {
+					return n, nil
+				}
+				return 0, err
+			}))
+			h, err := d.Start(ctx, e, 42, Options{ID: "native"})
+			require.NoError(t, err)
+			require.NoError(t, e.Dispatch(ctx))
+			worker := e.Worker()
+			done := make(chan error, 1)
+			go func() { done <- worker.Run() }()
+			select {
+			case <-started:
+			case err := <-done:
+				t.Fatalf("early stop: %v", err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			defer func() { require.NoError(t, worker.Shutdown()); require.NoError(t, <-done) }()
+			require.Eventually(t, func() bool {
+				if err := e.Dispatch(ctx); err != nil {
+					return false
+				}
+				state, err := e.Status(ctx, h.ID)
+				return err == nil && state == "completed"
+			}, 10*time.Second, 50*time.Millisecond)
+			n, err := h.Result(ctx)
+			require.NoError(t, err)
+			require.Equal(t, 42, n)
+		})
+	}
 }
