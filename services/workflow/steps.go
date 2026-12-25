@@ -73,6 +73,9 @@ func (c *Context) execute(fn handler, input []byte) (err error) {
 	if wait, ok := runErr.(recheck); ok {
 		return c.lease.Suspend(c, time.Now().Add(wait.delay), "", 0)
 	}
+	if IsTransient(runErr) {
+		return c.lease.Suspend(c, time.Now().Add(5*time.Second), "", 0)
+	}
 	if runErr != nil {
 		return c.lease.Finish(c, nil, false)
 	}
@@ -131,6 +134,9 @@ func Step[T any](c *Context, key string, p Retry, fn func(context.Context) (T, e
 	must(c.lease.Renew(c, c.e.lease))
 	out, err := fn(c)
 	must(c.Err())
+	if IsTransient(err) && p.Retryable == nil {
+		panic(pause{at: time.Now().Add(5 * time.Second)})
+	}
 	r.Attempts++
 	if err != nil && r.Attempts <= p.MaxRetries && (p.Retryable == nil || p.Retryable(err)) {
 		delay, cap := p.Base, p.Max

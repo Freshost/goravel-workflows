@@ -9,6 +9,7 @@ import (
 	"github.com/goravel/framework/contracts/foundation"
 
 	"github.com/freshost/goravel-workflows/commands"
+	"github.com/freshost/goravel-workflows/contracts"
 	"github.com/freshost/goravel-workflows/services/workflow"
 )
 
@@ -43,10 +44,21 @@ func (*ServiceProvider) Boot(app foundation.Application) {
 			return fn(e, ctx)
 		}
 	}
-	app.Commands([]console.Command{
+	ops := commands.Operations(func() (contracts.Operations, error) {
+		e, err := Resolve(app)
+		if err != nil {
+			return nil, err
+		}
+		store, ok := e.Store.(contracts.Operations)
+		if !ok {
+			return nil, fmt.Errorf("workflow store %T does not support administration", e.Store)
+		}
+		return store, nil
+	})
+	app.Commands(append(ops,
 		commands.NewMigrate(run((*workflow.Engine).Migrate)),
 		commands.NewDispatch(run((*workflow.Engine).RunDispatcher)),
-	})
+	))
 }
 
 func Resolve(app foundation.Application) (*workflow.Engine, error) {

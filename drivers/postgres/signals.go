@@ -65,7 +65,7 @@ func (e *Store) Signal(ctx context.Context, id, topic, key string, value any) er
 	}
 	return e.db.WithContext(ctx).Transaction(func(tx orm.Query) error {
 		var run struct{ Status string }
-		if err := findOne(tx.Table("gw_runs").Select("status").Where("id", id).LockForUpdate(), &run); err != nil {
+		if err := findOne(tx.Table("gw_runs").Select("status").Where("queue", e.name).Where("id", id).LockForUpdate(), &run); err != nil {
 			return err
 		}
 		// Compare JSON in PostgreSQL so that object key order is irrelevant.
@@ -87,7 +87,7 @@ func (e *Store) Signal(ctx context.Context, id, topic, key string, value any) er
 		if err := tx.Table("gw_signals").Create(map[string]any{"run_id": id, "key": key, "topic": topic, "payload": string(data)}); err != nil {
 			return err
 		}
-		_, err = tx.Table("gw_runs").Where("id", id).Where("wait_topic", topic).Update(map[string]any{"due": db.Raw("now()"), "dispatch_after": db.Raw("now()")})
+		_, err = tx.Table("gw_runs").Where("queue", e.name).Where("id", id).Where("wait_topic", topic).Update(map[string]any{"due": db.Raw("now()"), "dispatch_after": db.Raw("now()")})
 		return err
 	})
 }
@@ -97,6 +97,9 @@ func (l *lease) Child(ctx context.Context, r models.Request) error {
 		if err := l.lock(tx); err != nil {
 			return err
 		}
+		if r.Queue != l.queue {
+			return contracts.ErrConflict
+		}
 		return insert(tx, r, l.id)
 	})
 }
@@ -104,16 +107,20 @@ func (l *lease) Child(ctx context.Context, r models.Request) error {
 // A child insert locks the parent. Cancel each generation before reading its children.
 func (e *Store) Cancel(ctx context.Context, id string, children bool) error {
 	return e.db.WithContext(ctx).Transaction(func(tx orm.Query) error {
+		var root struct{ ID string }
+		if err := findOne(tx.Table("gw_runs").Select("id").Where("queue", e.name).Where("id", id).LockForUpdate(), &root); err != nil {
+			return err
+		}
 		pending := []string{id}
 		for len(pending) > 0 {
 			id, pending = pending[0], pending[1:]
-			_, err := tx.Table("gw_runs").Where("id", id).WhereIn("status", []any{"ready", "waiting", "running"}).
-				Update(map[string]any{"status": "cancelled", "lease_until": nil})
+			_, err := tx.Table("gw_runs").Where("queue", e.name).Where("id", id).WhereIn("status", []any{"ready", "waiting", "running"}).
+				Update(map[string]any{"status": "cancelled", "lease_until": nil, "finished_at": db.Raw("now()")})
 			if err != nil || !children {
 				return err
 			}
 			var ids []string
-			if err := tx.Table("gw_runs").Where("parent", id).Pluck("id", &ids); err != nil {
+			if err := tx.Table("gw_runs").Where("queue", e.name).Where("parent", id).Pluck("id", &ids); err != nil {
 				return err
 			}
 			pending = append(pending, ids...)

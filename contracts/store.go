@@ -48,3 +48,12 @@ type Claim struct {
 var ErrConflict = errors.New("workflow identity reused with different parameters")
 
 var ErrLostLease = errors.New("workflow lease lost")
+
+// Operations is optional for stores without Artisan administration.
+type Operations interface {
+	List(context.Context, int) ([]models.Run, error)
+	Show(context.Context, string) (models.History, error)
+	Retry(context.Context, string) error
+	Prune(context.Context, time.Time) (int64, error)
+	Cancel(context.Context, string, bool) error
+}

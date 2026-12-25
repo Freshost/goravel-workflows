@@ -34,7 +34,7 @@ func findOne(q orm.Query, dest any) error {
 }
 
 func (s *Store) Read(ctx context.Context, id, parent string) (string, []byte, error) {
-	q := s.db.WithContext(ctx).Query().Table("gw_runs").Select("status", "output").Where("id", id)
+	q := s.db.WithContext(ctx).Query().Table("gw_runs").Select("status", "output").Where("queue", s.name).Where("id", id)
 	if parent != "" {
 		q = q.Where("parent", parent)
 	}
@@ -47,17 +47,22 @@ func (s *Store) Read(ctx context.Context, id, parent string) (string, []byte, er
 }
 
 func (s *Store) Create(ctx context.Context, req models.Request) error {
+	if req.Queue != s.name {
+		return contracts.ErrConflict
+	}
 	return insert(s.db.WithContext(ctx).Query(), req, nil)
 }
 
 func (s *Store) Migrate(ctx context.Context) error {
-	_, err := s.db.WithContext(ctx).Query().Exec(migrations.PostgreSQL)
-	return err
+	return migrations.Apply(ctx, s.db)
 }
 
 func (s *Store) CreateTx(tx orm.Query, req models.Request) error {
 	if tx == nil || !tx.InTransaction() || !strings.EqualFold(tx.Driver(), "postgresql") && !strings.EqualFold(tx.Driver(), "postgres") {
 		return errors.New("active PostgreSQL transaction required")
+	}
+	if req.Queue != s.name {
+		return contracts.ErrConflict
 	}
 	return insert(tx, req, nil)
 }

@@ -12,9 +12,9 @@ import (
 )
 
 type lease struct {
-	db  orm.Orm
-	id  string
-	gen int64
+	db        orm.Orm
+	id, queue string
+	gen       int64
 }
 
 func (l *lease) Renew(ctx context.Context, d time.Duration) error {
@@ -26,7 +26,7 @@ func (l *lease) Checkpoint(ctx context.Context, data []byte) error {
 }
 
 func (l *lease) Finish(ctx context.Context, data []byte, success bool) error {
-	values := map[string]any{"status": "failed", "lease_until": nil}
+	values := map[string]any{"status": "failed", "lease_until": nil, "finished_at": db.Raw("now()")}
 	if success {
 		values["status"] = "completed"
 		values["output"] = string(data)
@@ -35,7 +35,7 @@ func (l *lease) Finish(ctx context.Context, data []byte, success bool) error {
 }
 
 func (l *lease) active(q orm.Query) orm.Query {
-	return q.Table("gw_runs").Where("id", l.id).Where("generation", l.gen).Where("status", "running").Where("lease_until > clock_timestamp()")
+	return q.Table("gw_runs").Where("queue", l.queue).Where("id", l.id).Where("generation", l.gen).Where("status", "running").Where("lease_until > clock_timestamp()")
 }
 
 func (l *lease) update(ctx context.Context, values map[string]any) error {
@@ -94,5 +94,5 @@ func (e *Store) Claim(ctx context.Context, id string, limit int, ttl time.Durati
 	if row.Generation == 0 {
 		return nil, sql.ErrNoRows
 	}
-	return &contracts.Claim{Lease: &lease{db: e.db, id: id, gen: row.Generation}, Workflow: row.Workflow, Input: row.Input, Journal: row.Journal}, nil
+	return &contracts.Claim{Lease: &lease{db: e.db, id: id, queue: e.name, gen: row.Generation}, Workflow: row.Workflow, Input: row.Input, Journal: row.Journal}, nil
 }
