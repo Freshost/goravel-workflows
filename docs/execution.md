@@ -31,7 +31,7 @@ receipt, err := workflow.Step(c, "apply", workflow.Retry{
 })
 ```
 
-A retry budget of seven allows eight observed attempts. A crash before a checkpoint can repeat an external action. Pass a stable idempotency key and honor context cancellation. Store sanitized JSON results, including any failure details needed by a handler. The engine returns `ErrFailed` on a terminal step failure. A handler may persist a business failure and return a normal result. Unhandled errors and panics fail the run.
+A retry budget of seven allows eight observed attempts. A crash before a checkpoint can repeat an external action. Pass a stable idempotency key and honor context cancellation. Store sanitized JSON results, including any failure details needed by a handler. The engine returns `ErrFailed` on a terminal step failure. A handler may persist a business failure and return a normal result. Handlers returning errors recognized by `workflow.IsTransient` release the worker for another attempt after five seconds. Steps use the same rule without spending their retry budget unless you supply `Retryable`. Supply a predicate for bounded network retries. Other unhandled errors and handler panics fail the run.
 
 Use `Sleep(c, key, duration)` and `WaitForSignal[T](c, key, topic, timeout)` to release the worker. A nonpositive signal timeout waits indefinitely. Signals are deduplicated by run and signal key and consumed in order per topic. Start parallel children with `definition.Child(c, input, options)` before calling each handle's `Await(c, key, timeout)`. Use a unique child ID per parent and step. `e.Cancel(ctx, id, true)` also cancels descendants. A cancellation fences writes immediately. In-flight code observes cancellation on lease refresh and external actions already accepted cannot be undone.
 
@@ -39,7 +39,7 @@ Use `Sleep(c, key, duration)` and `WaitForSignal[T](c, key, topic, timeout)` to 
 
 Use `Schedule`, `Schedules(ctx, prefix)` and `Unschedule` on the target engine. A schedule uses a five- or six-field cron expression and IANA zone. The versioned handler accepts `models.Tick[T]` containing the schedule name, UTC scheduled time and typed input. Missed intervals are coalesced and ticks older than the current minute are skipped. Keep hosts synchronized.
 
-The journal is stored as JSONB on each run. Keep inputs and results small and store large objects externally. The package does not prune history. Retain run identities for the full deduplication window. Protect and back up the database, including recorded signals. No external side effect has an exactly-once guarantee.
+The journal is stored as JSONB on each run. Keep inputs and results small and store large objects externally. Protect and back up the database, including recorded signals. No external side effect has an exactly-once guarantee.
 
 ## Goravel integration
 
@@ -50,3 +50,19 @@ The driver uses Goravel ORM for queries, locks and transactions. PostgreSQL-spec
 The PostgreSQL implementation satisfies the [Store and Lease contracts](../contracts/store.go). Supply a custom implementation with `workflow.NewWithStore`. Store drivers must compare identity and input on duplicate creation, fail closed on unsupported caller transactions, and return `sql.ErrNoRows` for ineligible claims and absent signals. A lease is valid only for the claimed generation. The journal is an opaque JSON document. The signal cursor is the last consumed sequence for that topic. Queue drivers use the normal Goravel driver contract independently of storage.
 
 For a long-running external job, checkpoint admission in a step and inspect the external state on each handler invocation. Return `workflow.RecheckAfter(delay)` from the handler while the job is pending. This releases the worker and schedules a fresh observation without appending an entry for each poll. Keep a durable deadline in the application and return a terminal outcome when it expires.
+
+## Administration
+
+Commands use the configured queue. Restrict command access to authorized operators. List and show return metadata without input, result or signal bodies.
+
+```sh
+./artisan workflows:list --limit=25
+./artisan workflows:show --id=review-42
+./artisan workflows:retry --id=review-42
+./artisan workflows:cancel --id=review-43
+./artisan workflows:prune --days=30
+```
+
+Retry accepts a failed root and reuses its ID, successful checkpoints, timers and consumed signals. It clears failed step entries. Check external effects first. Retry cannot undo child runs or reset application records. Cancel includes descendants. Use domain commands whenever application state must change with the run.
+
+Prune compacts up to 500 old completed or cancelled runs per call. Repeat until the count reaches zero. It removes journals and signals while retaining the ID, input and outcome for deduplication and lookup. Failed runs remain available for retry. Compaction is irreversible and does not erase personal data from retained fields.

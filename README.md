@@ -35,7 +35,7 @@ WORKFLOW_CONCURRENCY=4
 
 ## Imports
 
-The package layout changed before the first stable release. Keep the root import for provider registration. Import `services/workflow` for execution, `models` for `Options`, `Request`, `Schedule` and `Tick`, and `contracts` for `ErrConflict` and `ErrLostLease`. Use `postgres.New(app.MakeOrm(), queue)` from `drivers/postgres` for direct store access. Both `postgres.New` and `workflow.New` now accept a Goravel ORM instance.
+Keep the root import for provider registration. Import `services/workflow` for execution, `models` for `Options`, `Request`, `Schedule` and `Tick`, and `contracts` for `ErrConflict` and `ErrLostLease`. Use `postgres.New(app.MakeOrm(), queue)` from `drivers/postgres` for direct store access. Both `postgres.New` and `workflow.New` accept a Goravel ORM instance.
 
 ## Example
 
@@ -57,4 +57,10 @@ func register(e *workflow.Engine) error {
 
 Resolve the engine with `facades.Workflow()` from the package's `facades` subpackage or `workflows.Resolve(app)` in a provider. A producer calls `review.Start(ctx, e, input, models.Options{ID: id})` or `review.EnqueueInTransaction(e, tx, input, options)` inside an active Goravel transaction. An authorized caller sends `e.Signal(ctx, id, "answer", responseID, true)`. Retrieve the result with `workflow.Lookup[bool](e, id).Result(ctx)`.
 
-See [execution and recovery](docs/execution.md) for retries, ordering, child workflows, scheduling, and operating limits. Development status is pre-release. The MIT license applies.
+The [approval worker](examples/approval/approval.go) connects the producer, signal and worker. Run `approval.Serve(ctx, app, publish)` in a dedicated Goravel process with a shutdown context and an idempotent publisher. In your authorized HTTP handlers use the resolved engine with `approval.Start` and `approval.Answer`. Keep the dispatcher running separately.
+
+## Operations
+
+Use `workflows:list` and `workflows:show` to inspect runs. Read [execution and recovery](docs/execution.md) before retrying, cancelling or compacting history. See [storage drivers and DBOS migration](docs/storage.md) for backend requirements.
+
+Licensed under MIT.
