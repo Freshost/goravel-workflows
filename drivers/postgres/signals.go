@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/freshost/goravel-workflows/contracts"
+	"github.com/freshost/goravel-workflows/models"
 )
 
 func (l *lease) lock(ctx context.Context, tx *sql.Tx) error {
@@ -48,6 +49,7 @@ type reader interface {
 func (l *lease) Receive(ctx context.Context, topic string, seq int64, until time.Time) (int64, []byte, error) {
 	return l.inbox(ctx, l.db, topic, seq, until)
 }
+
 func (l *lease) inbox(ctx context.Context, db reader, topic string, seq int64, until time.Time) (int64, []byte, error) {
 	var data []byte
 	err := db.QueryRowContext(ctx, "SELECT seq,payload FROM gw_signals WHERE run_id=$1 AND topic=$2 AND seq>$3 AND received<=$4 ORDER BY seq LIMIT 1", l.id, topic, seq, until).Scan(&seq, &data)
@@ -94,7 +96,7 @@ func (e *Store) Signal(ctx context.Context, id, topic, key string, value any) er
 	return tx.Commit()
 }
 
-func (l *lease) Child(ctx context.Context, r contracts.Request) error {
+func (l *lease) Child(ctx context.Context, r models.Request) error {
 	tx, err := l.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err

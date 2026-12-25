@@ -1,123 +1,69 @@
-// Package workflows runs replayable Go handlers over Goravel queues.
+// Package workflows integrates the workflow engine with Goravel.
 package workflows
 
 import (
 	"context"
-	"database/sql"
-	"encoding/json"
+	_ "embed"
 	"errors"
-	"time"
 
-	"github.com/freshost/goravel-workflows/contracts"
-	"github.com/goravel/framework/contracts/database/orm"
-	"github.com/goravel/framework/contracts/queue"
+	"github.com/goravel/framework/contracts/config"
+	"github.com/goravel/framework/contracts/foundation"
+
+	"github.com/freshost/goravel-workflows/services/workflow"
 )
 
-type Definition[I, O any] struct{ Name string }
-type Handle[O any] struct {
-	ID     string
-	engine *Engine
-}
-type handler func(*Context, json.RawMessage) (any, error)
+// DefaultConfig is installed into the host application by Artisan.
+//
+//go:embed config/workflows.go
+var DefaultConfig string
 
-// Configure limits before serving. Limits apply across all workers of this queue.
-type Engine struct {
-	base context.Context
-	Store
-	queues           queue.Queue
-	connection, name string
-	handlers         map[string]handler
-	Limit            int
-	lease            time.Duration
-}
+var (
+	ErrNotRegistered = errors.New("register the workflows service provider first")
+	ErrMissingORM    = errors.New("Goravel ORM required")
+	ErrInvalidLimit  = errors.New("negative concurrency limit")
+)
 
-func New(db *sql.DB, queues queue.Queue, connection, name string) (*Engine, error) {
-	if db == nil {
-		return nil, errors.New("database required")
+func queueConfig(cfg config.Config) (string, string) {
+	connection := cfg.GetString("workflows.connection")
+	if connection == "" {
+		connection = cfg.GetString("queue.default")
 	}
-	return NewWithStore(NewPostgresStore(db, name), queues, connection)
+	name := cfg.GetString("workflows.queue")
+	if name == "" {
+		name = cfg.GetString("queue.connections."+connection+".queue", "default")
+	}
+	return connection, name
 }
 
-func NewWithStore(store Store, queues queue.Queue, connection string) (*Engine, error) {
-	if store == nil || queues == nil || connection == "" || store.QueueName() == "" {
-		return nil, errors.New("database, queue, connection and queue name required")
+// NewWorkflow creates a fresh engine for a worker with its own handler lifecycle.
+func NewWorkflow(app foundation.Application) (*workflow.Engine, error) {
+	cfg := app.MakeConfig()
+	conn, name := queueConfig(cfg)
+	store := app.MakeOrm()
+	if store == nil {
+		return nil, ErrMissingORM
 	}
-	name := store.QueueName()
-	driver, err := queues.Connection(connection)
+	db, err := store.DB()
 	if err != nil {
 		return nil, err
 	}
-	if driver.Driver() == queue.DriverSync {
-		return nil, errors.New("workflows require an asynchronous queue")
+	e, err := workflow.New(db, app.MakeQueue(), conn, name)
+	if err != nil {
+		return nil, err
 	}
-	e := &Engine{base: context.Background(), Store: store, queues: queues, connection: connection, name: name, handlers: make(map[string]handler), lease: 30 * time.Second}
-	queues.Register([]queue.Job{wake{e}})
-	return e, nil
-}
-
-// Register is called once per versioned definition before consuming jobs.
-func (d Definition[I, O]) Register(e *Engine, fn func(*Context, I) (O, error)) error {
-	if d.Name == "" || e.handlers[d.Name] != nil || fn == nil {
-		return errors.New("empty or duplicate workflow registration")
+	ctx := app.Context()
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	e.handlers[d.Name] = func(c *Context, b json.RawMessage) (any, error) {
-		var in I
-		if err := json.Unmarshal(b, &in); err != nil {
+	e.WithContext(ctx)
+	e.Limit = cfg.GetInt("workflows.limit", 0)
+	if e.Limit < 0 {
+		return nil, ErrInvalidLimit
+	}
+	if cfg.GetBool("workflows.auto_migrate", false) {
+		if err = e.Migrate(ctx); err != nil {
 			return nil, err
 		}
-		return fn(c, in)
 	}
-	return nil
-}
-
-func (d Definition[I, O]) Start(ctx context.Context, e *Engine, in I, o Options) (Handle[O], error) {
-	a, err := contracts.NewRequest(d.Name, e.name, in, o)
-	if err == nil {
-		err = e.Create(ctx, a)
-	}
-	if err != nil {
-		return Handle[O]{}, err
-	}
-	return Lookup[O](e, o.ID), nil
-}
-
-func (d Definition[I, O]) EnqueueInTransaction(e *Engine, tx orm.Query, in I, o Options) (Handle[O], error) {
-	a, err := contracts.NewRequest(d.Name, e.name, in, o)
-	if err != nil {
-		return Handle[O]{}, err
-	}
-	if err = e.CreateTx(tx, a); err != nil {
-		return Handle[O]{}, err
-	}
-	return Lookup[O](e, o.ID), nil
-}
-
-func Lookup[O any](e *Engine, id string) Handle[O] { return Handle[O]{id, e} }
-func (e *Engine) Status(ctx context.Context, id string) (string, error) {
-	state, _, err := e.Read(ctx, id, "")
-	return state, err
-}
-
-func (h Handle[O]) Result(ctx context.Context) (O, error) {
-	var out O
-	for {
-		status, data, err := h.engine.Read(ctx, h.ID, "")
-		if err != nil {
-			return out, err
-		}
-		switch status {
-		case "completed":
-			err = json.Unmarshal(data, &out)
-			return out, err
-		case "cancelled":
-			return out, ErrCancelled
-		case "failed":
-			return out, ErrFailed
-		}
-		select {
-		case <-ctx.Done():
-			return out, ctx.Err()
-		case <-time.After(200 * time.Millisecond):
-		}
-	}
+	return e, nil
 }

@@ -1,4 +1,4 @@
-package workflows
+package workflow
 
 import (
 	"context"
@@ -8,6 +8,9 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/freshost/goravel-workflows/contracts"
+	"github.com/freshost/goravel-workflows/models"
 )
 
 // Exit a separate process after its first checkpoint. The next worker must
@@ -16,7 +19,7 @@ func TestWorkerProcessExit(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	child := os.Getenv("WORKFLOW_CRASH_CHILD") == "1"
-	store, queue, _ := fixture(t)
+	store, queue, _ := Fixture(t)
 	pool, err := store.DB()
 	require.NoError(t, err)
 	e, err := New(pool, queue, "nats", "tasks")
@@ -26,7 +29,7 @@ func TestWorkerProcessExit(t *testing.T) {
 	require.NoError(t, d.Register(e, func(c *Context, in int) (int, error) {
 		n, err := Step(c, "first", Retry{}, func(context.Context) (int, error) {
 			if !child {
-				return 0, ErrConflict
+				return 0, contracts.ErrConflict
 			}
 			return in + 1, nil
 		})
@@ -45,7 +48,7 @@ func TestWorkerProcessExit(t *testing.T) {
 	require.NoError(t, e.Migrate(ctx))
 	_, err = pool.Exec("TRUNCATE gw_runs,gw_signals,gw_schedules")
 	require.NoError(t, err)
-	h, err := d.Start(ctx, e, 40, Options{ID: "crash"})
+	h, err := d.Start(ctx, e, 40, models.Options{ID: "crash"})
 	require.NoError(t, err)
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestWorkerProcessExit$")
 	cmd.Env = append(os.Environ(), "WORKFLOW_CRASH_CHILD=1")

@@ -4,10 +4,11 @@ Replayable Go workflows for Goravel 1.18 with PostgreSQL and native asynchronous
 
 ## Structure
 
-- The root package defines workflows, steps, waits, queue workers and the Goravel service provider.
-- [contracts](contracts) defines the store and lease interfaces shared by drivers.
-- [drivers/postgres](drivers/postgres) implements persistence and embeds its [migrations](drivers/postgres/migrations).
-- [commands](commands), [facades](facades) and [setup](setup) provide Artisan commands, engine resolution and installation.
+- [workflow.go](workflow.go) and [service_provider.go](service_provider.go) create and register the engine.
+- [services/workflow](services/workflow) runs definitions, steps, waits, scheduled dispatch and queue workers.
+- [models](models) defines run requests and schedules. [contracts](contracts) defines the store and lease interfaces.
+- [drivers/postgres](drivers/postgres) implements persistence using the [migrations](migrations).
+- [commands](commands), [facades](facades), [config](config) and [setup](setup) integrate with Goravel.
 
 ## Setup
 
@@ -17,7 +18,7 @@ In a Goravel 1.18 application with Go 1.26 and the standard bootstrap layout, ru
 ./artisan package:install github.com/freshost/goravel-workflows
 ```
 
-The [installer](setup/setup.go) registers the provider and adds [config/workflows.go](setup/config/workflows.go). For a manual installation, add the module, import it as `workflows` and register `&workflows.ServiceProvider{}` after the ORM and queue providers. Publish the optional configuration with `./artisan vendor:publish --package=github.com/freshost/goravel-workflows`.
+The [installer](setup/setup.go) registers the provider and adds [config/workflows.go](config/workflows.go). For a manual installation, add the module, import it as `workflows` and register `&workflows.ServiceProvider{}` after the ORM and queue providers. Publish the optional configuration with `./artisan vendor:publish --package=github.com/freshost/goravel-workflows`.
 
 1. Register the PostgreSQL and queue drivers.
 2. Configure PostgreSQL as the default database. Provision the native queue driver and its tables or stream and durable consumer. The package inherits `queue.default` and the selected connection's queue name. Override only what differs.
@@ -32,18 +33,28 @@ WORKFLOW_QUEUE=approvals
 WORKFLOW_CONCURRENCY=4
 ```
 
+## Imports
+
+The package layout changed before the first stable release. Keep the root import for provider registration. Import `services/workflow` for execution, `models` for `Options`, `Request`, `Schedule` and `Tick`, and `contracts` for `ErrConflict` and `ErrLostLease`. Use `postgres.New(db, queue)` from `drivers/postgres` for direct store access.
+
 ## Example
 
 ```go
-var review = workflows.Definition[string, bool]{Name: "review.v1"}
+import (
+    "time"
 
-func register(e *workflows.Engine) error {
-    return review.Register(e, func(c *workflows.Context, input string) (bool, error) {
-        return workflows.WaitForSignal[bool](c, "approval", "answer", 24*time.Hour)
+    "github.com/freshost/goravel-workflows/services/workflow"
+)
+
+var review = workflow.Definition[string, bool]{Name: "review.v1"}
+
+func register(e *workflow.Engine) error {
+    return review.Register(e, func(c *workflow.Context, input string) (bool, error) {
+        return workflow.WaitForSignal[bool](c, "approval", "answer", 24*time.Hour)
     })
 }
 ```
 
-Resolve the engine with `facades.Workflow()` from the package's `facades` subpackage or `workflows.Resolve(app)` in a provider. A producer calls `review.Start(ctx, e, input, workflows.Options{ID: id})` or `review.EnqueueInTransaction(e, tx, input, options)` inside an active Goravel transaction. An authorized caller sends `e.Signal(ctx, id, "answer", responseID, true)`. Retrieve the result with `workflows.Lookup[bool](e, id).Result(ctx)`.
+Resolve the engine with `facades.Workflow()` from the package's `facades` subpackage or `workflows.Resolve(app)` in a provider. A producer calls `review.Start(ctx, e, input, models.Options{ID: id})` or `review.EnqueueInTransaction(e, tx, input, options)` inside an active Goravel transaction. An authorized caller sends `e.Signal(ctx, id, "answer", responseID, true)`. Retrieve the result with `workflow.Lookup[bool](e, id).Result(ctx)`.
 
 See [execution and recovery](docs/execution.md) for retries, ordering, child workflows, scheduling, and operating limits. Development status is pre-release. The MIT license applies.

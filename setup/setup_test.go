@@ -9,6 +9,8 @@ import (
 	"github.com/goravel/framework/packages"
 	"github.com/goravel/framework/support"
 	"github.com/stretchr/testify/require"
+
+	workflows "github.com/freshost/goravel-workflows"
 )
 
 func TestPackageLifecycle(t *testing.T) {
@@ -34,13 +36,13 @@ func Providers() []foundation.ServiceProvider{return []foundation.ServiceProvide
 		configure(packages.Setup([]string{action, "--main-path=example"}), "github.com/freshost/goravel-workflows")
 	}
 	run("install")
-	require.Equal(t, config, read(target))
+	require.Equal(t, workflows.DefaultConfig, read(target))
 	require.Contains(t, read(providers), `workflows "github.com/freshost/goravel-workflows"`)
 	run("uninstall")
 	_, err := os.Stat(target)
 	require.ErrorIs(t, err, os.ErrNotExist)
 	require.NotContains(t, read(providers), "goravel-workflows")
-	custom := config + "\n// Application settings\n"
+	custom := workflows.DefaultConfig + "\n// Application settings\n"
 	require.NoError(t, os.WriteFile(target, []byte(custom), 0644))
 	run("install")
 	run("install")

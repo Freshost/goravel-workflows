@@ -1,4 +1,4 @@
-package workflows
+package workflow_test
 
 import (
 	"testing"
@@ -7,10 +7,13 @@ import (
 	"github.com/goravel/framework/contracts/binding"
 	"github.com/goravel/framework/foundation"
 	"github.com/stretchr/testify/require"
+
+	workflows "github.com/freshost/goravel-workflows"
+	"github.com/freshost/goravel-workflows/services/workflow"
 )
 
 func TestServiceProvider(t *testing.T) {
-	orm, queue, _ := fixture(t)
+	orm, queue, _ := workflow.Fixture(t)
 	app := foundation.NewApplication()
 	cfg := config.NewApplication("")
 	cfg.Add("queue.default", "database")
@@ -22,17 +25,17 @@ func TestServiceProvider(t *testing.T) {
 	app.Instance(binding.Config, cfg)
 	app.Instance(binding.Orm, orm)
 	app.Instance(binding.Queue, queue)
-	p := &ServiceProvider{}
+	p := &workflows.ServiceProvider{}
 	p.Register(app)
 	p.Boot(app)
-	e, err := Resolve(app)
+	e, err := workflows.Resolve(app)
 	require.NoError(t, err)
-	require.Equal(t, "database", e.connection)
+	require.NoError(t, e.Dispatch(t.Context()))
 	require.Equal(t, "tasks", e.QueueName())
 	require.Equal(t, 4, e.Limit)
 	cfg.Add("workflows.connection", "nats")
 	cfg.Add("queue.connections.nats.queue", "other")
-	conn, name := queueConfig(cfg)
-	require.Equal(t, "nats", conn)
-	require.Equal(t, "other", name)
+	other, err := workflows.NewWorkflow(app)
+	require.NoError(t, err)
+	require.Equal(t, "other", other.QueueName())
 }

@@ -4,11 +4,11 @@
 
 Use one database or isolated schema per application. Treat run IDs as unique across that schema, even across queues. Authorize every caller and scope IDs, partition keys and signal keys before handing them to the engine. Queue names identify a single delivery connection within a schema. Keep the queue, concurrency limit and registered versions consistent across workers. An omitted or zero limit permits unlimited active claims. Worker parallelism still follows Goravel configuration.
 
-Use one engine per queue. With the service provider, resolve the singleton during boot before consuming jobs. For additional queues call `workflows.New(pool, app.MakeQueue(), connection, queueName)` with the default ORM pool. Run `e.RunDispatcher(ctx)` for that queue and obtain its native consumer from `worker := e.Worker()`. Call `worker.Run()` in the worker process and `worker.Shutdown()` once on shutdown. Bind the execution context with `e.WithContext(ctx)` before starting if the host owns shutdown. Avoid starting another consumer of that queue without the same job registry.
+Use one engine per queue. With the service provider, resolve the singleton during boot before consuming jobs. For additional queues call `workflow.New(pool, app.MakeQueue(), connection, queueName)` with the default ORM pool. Run `e.RunDispatcher(ctx)` for that queue and obtain its native consumer from `worker := e.Worker()`. Call `worker.Run()` in the worker process and `worker.Shutdown()` once on shutdown. Bind the execution context with `e.WithContext(ctx)` before starting if the host owns shutdown. Avoid starting another consumer of that queue without the same job registry.
 
 ## Transactions and recovery
 
-Use a stable operation ID for each logical run. Submitting the same input, name, queue, priority, partition and parent under the same ID is idempotent. A mismatch returns `ErrConflict`. For a business write, call `EnqueueInTransaction` in the same PostgreSQL database and schema and propagate any error to roll back. Returning from the call does not imply a commit. A separate connection cannot observe the pending dispatch until commit.
+Use a stable operation ID for each logical run. Submitting the same input, name, queue, priority, partition and parent under the same ID is idempotent. A mismatch returns `contracts.ErrConflict`. For a business write, call `EnqueueInTransaction` in the same PostgreSQL database and schema and propagate any error to roll back. Returning from the call does not imply a commit. A separate connection cannot observe the pending dispatch until commit.
 
 `RunDispatcher` checks once at startup and registers a Goravel Task Scheduling callback with `EverySecond().SkipIfStillRunning()`. Each dispatcher owns its scheduler. Cancelling its context stops it on the next tick after any active dispatch returns. No additional `schedule:run` process is required. PostgreSQL coordinates delivery across processes and stores dynamic schedules.
 
@@ -21,7 +21,7 @@ An empty partition permits independent runs. In each nonempty partition, the low
 Handlers re-enter from the beginning. Keep control flow deterministic and give each step, timer, join and signal wait a stable unique key. Register a new versioned name for incompatible changes. Keep old handlers until their runs finish. Never share a workflow context across goroutines or intercept the engine's internal suspension panic. Deferred code executes on suspension too.
 
 ```go
-receipt, err := workflows.Step(c, "apply", workflows.Retry{
+receipt, err := workflow.Step(c, "apply", workflow.Retry{
     MaxRetries: 7,
     Base: time.Second,
     Max: time.Minute,
@@ -37,7 +37,7 @@ Use `Sleep(c, key, duration)` and `WaitForSignal[T](c, key, topic, timeout)` to 
 
 ## Scheduling and retention
 
-Use `Schedule`, `Schedules(ctx, prefix)` and `Unschedule` on the target engine. A schedule uses a five- or six-field cron expression and IANA zone. The versioned handler accepts `Tick[T]` containing the schedule name, UTC scheduled time and typed input. Missed intervals are coalesced and ticks older than the current minute are skipped. Keep hosts synchronized.
+Use `Schedule`, `Schedules(ctx, prefix)` and `Unschedule` on the target engine. A schedule uses a five- or six-field cron expression and IANA zone. The versioned handler accepts `models.Tick[T]` containing the schedule name, UTC scheduled time and typed input. Missed intervals are coalesced and ticks older than the current minute are skipped. Keep hosts synchronized.
 
 The journal is stored as JSONB on each run. Keep inputs and results small and store large objects externally. The package does not prune history. Retain run identities for the full deduplication window. Protect and back up the database, including recorded signals. No external side effect has an exactly-once guarantee.
 
@@ -45,6 +45,6 @@ The journal is stored as JSONB on each run. Keep inputs and results small and st
 
 The package follows [Goravel package development](https://www.goravel.dev/digging-deeper/package-development.html). The root provider owns the singleton, publishes the configuration and registers the Artisan commands. The facade uses the registered application. Prefer explicit resolution in application providers. The installer targets the Goravel 1.18 bootstrap layout. Uninstallation keeps customized configuration and all persisted data.
 
-The PostgreSQL implementation satisfies the [Store and Lease contracts](../contracts/store.go). Supply a custom implementation with `NewWithStore`. Store drivers must compare identity and input on duplicate creation, fail closed on unsupported caller transactions, and return `sql.ErrNoRows` for ineligible claims and absent signals. A lease is valid only for the claimed generation. The journal is an opaque JSON document. The signal cursor is the last consumed sequence for that topic. Queue drivers use the normal Goravel driver contract independently of storage.
+The PostgreSQL implementation satisfies the [Store and Lease contracts](../contracts/store.go). Supply a custom implementation with `workflow.NewWithStore`. Store drivers must compare identity and input on duplicate creation, fail closed on unsupported caller transactions, and return `sql.ErrNoRows` for ineligible claims and absent signals. A lease is valid only for the claimed generation. The journal is an opaque JSON document. The signal cursor is the last consumed sequence for that topic. Queue drivers use the normal Goravel driver contract independently of storage.
 
-For a long-running external job, checkpoint admission in a step and inspect the external state on each handler invocation. Return `workflows.RecheckAfter(delay)` from the handler while the job is pending. This releases the worker and schedules a fresh observation without appending an entry for each poll. Keep a durable deadline in the application and return a terminal outcome when it expires.
+For a long-running external job, checkpoint admission in a step and inspect the external state on each handler invocation. Return `workflow.RecheckAfter(delay)` from the handler while the job is pending. This releases the worker and schedules a fresh observation without appending an entry for each poll. Keep a durable deadline in the application and return a terminal outcome when it expires.

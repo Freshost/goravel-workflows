@@ -1,4 +1,4 @@
-package workflows
+package workflow
 
 import (
 	"context"
@@ -11,11 +11,14 @@ import (
 
 	"github.com/goravel/framework/contracts/database/orm"
 	"github.com/stretchr/testify/require"
+
+	"github.com/freshost/goravel-workflows/contracts"
+	"github.com/freshost/goravel-workflows/models"
 )
 
 func engine(t *testing.T, connection string) (*Engine, orm.Orm) {
 	t.Helper()
-	store, queue, _ := fixture(t)
+	store, queue, _ := Fixture(t)
 	pool, err := store.DB()
 	require.NoError(t, err)
 	e, err := New(pool, queue, connection, "tasks")
@@ -48,7 +51,7 @@ func TestRecovery(t *testing.T) {
 			db, dbErr := store.DB()
 			require.NoError(t, dbErr)
 			d := Definition[int, int]{"approval.v1"}
-			o := Options{ID: "first"}
+			o := models.Options{ID: "first"}
 			rollback := errors.New("rollback")
 			err := store.Transaction(func(tx orm.Query) error {
 				_, err := d.EnqueueInTransaction(e, tx, 4, o)
@@ -64,7 +67,7 @@ func TestRecovery(t *testing.T) {
 			h, err := d.Start(ctx, e, 4, o)
 			require.NoError(t, err)
 			_, err = d.Start(ctx, e, 5, o)
-			require.ErrorIs(t, err, ErrConflict)
+			require.ErrorIs(t, err, contracts.ErrConflict)
 			var calls int
 			run := func(c *Context, in int) (int, error) {
 				n, err := Step(c, "once", Retry{}, func(context.Context) (int, error) { calls++; return in * 2, nil })
@@ -88,7 +91,7 @@ func TestRecovery(t *testing.T) {
 			for range 2 {
 				require.NoError(t, restarted.Signal(ctx, h.ID, "answer", "reply", 2))
 			}
-			require.ErrorIs(t, restarted.Signal(ctx, h.ID, "answer", "reply", 3), ErrConflict)
+			require.ErrorIs(t, restarted.Signal(ctx, h.ID, "answer", "reply", 3), contracts.ErrConflict)
 			deliver(t, restarted, false)
 			require.NoError(t, restarted.Resume(ctx, h.ID))
 			wait, stop := context.WithTimeout(ctx, time.Second)
@@ -120,7 +123,7 @@ func TestPartitionRetryAndFailure(t *testing.T) {
 		})
 	}))
 	for i, id := range []string{"delete", "create"} {
-		_, err := d.Start(ctx, e, id, Options{ID: id, Partition: "zone", Priority: int64(2 - i)})
+		_, err := d.Start(ctx, e, id, models.Options{ID: id, Partition: "zone", Priority: int64(2 - i)})
 		require.NoError(t, err)
 	}
 	for _, id := range []string{"delete", "create", "delete"} {
@@ -146,7 +149,7 @@ func TestFenceAndLimit(t *testing.T) {
 	var calls atomic.Int32
 	require.NoError(t, d.Register(e, func(c *Context, n int) (int, error) { calls.Add(1); return n, nil }))
 	for _, id := range []string{"a", "b"} {
-		_, err := d.Start(ctx, e, 1, Options{ID: id})
+		_, err := d.Start(ctx, e, 1, models.Options{ID: id})
 		require.NoError(t, err)
 	}
 	stale, err := e.Claim(ctx, "a", e.Limit, e.lease)
@@ -157,7 +160,7 @@ func TestFenceAndLimit(t *testing.T) {
 	_, err = db.Exec("UPDATE gw_runs SET lease_until=now() WHERE id='a'")
 	require.NoError(t, err)
 	require.NoError(t, e.Resume(ctx, "a"))
-	require.ErrorIs(t, stale.Finish(ctx, nil, false), ErrLostLease)
+	require.ErrorIs(t, stale.Finish(ctx, nil, false), contracts.ErrLostLease)
 	require.NoError(t, e.Resume(ctx, "b"))
 	require.EqualValues(t, 2, calls.Load())
 }
@@ -172,11 +175,11 @@ func TestChildrenAndCancellation(t *testing.T) {
 		if n != 0 {
 			return n, nil
 		}
-		a, err := d.Child(c, 1, Options{ID: c.ID + "a"})
+		a, err := d.Child(c, 1, models.Options{ID: c.ID + "a"})
 		if err != nil {
 			return 0, err
 		}
-		b, err := d.Child(c, 2, Options{ID: c.ID + "b"})
+		b, err := d.Child(c, 2, models.Options{ID: c.ID + "b"})
 		if err != nil {
 			return 0, err
 		}
@@ -188,7 +191,7 @@ func TestChildrenAndCancellation(t *testing.T) {
 		return x + y, err
 	}))
 	for _, id := range []string{"parent", "cancel"} {
-		_, err := d.Start(ctx, e, 0, Options{ID: id})
+		_, err := d.Start(ctx, e, 0, models.Options{ID: id})
 		require.NoError(t, err)
 		require.NoError(t, e.Resume(ctx, id))
 	}
@@ -216,7 +219,7 @@ func TestCron(t *testing.T) {
 	db, dbErr := store.DB()
 	require.NoError(t, dbErr)
 	ctx := t.Context()
-	s := Schedule{Name: "tenant.task", Workflow: "tick.v1", Expression: "0 8 * * *", Zone: "Europe/Prague", Input: json.RawMessage("42")}
+	s := models.Schedule{Name: "tenant.task", Workflow: "tick.v1", Expression: "0 8 * * *", Zone: "Europe/Prague", Input: json.RawMessage("42")}
 	require.NoError(t, e.Schedule(ctx, s))
 	list, err := e.Schedules(ctx, "tenant.")
 	require.NoError(t, err)
@@ -245,9 +248,9 @@ func TestDisconnectedPublisher(t *testing.T) {
 	db, dbErr := store.DB()
 	require.NoError(t, dbErr)
 	d := Definition[int, int]{"outage.v1"}
-	_, err := d.Start(ctx, e, 1, Options{ID: "outage"})
+	_, err := d.Start(ctx, e, 1, models.Options{ID: "outage"})
 	require.NoError(t, err)
-	_, broken, nc := fixture(t)
+	_, broken, nc := Fixture(t)
 	nc.Close()
 	offline, err := New(db, broken, "nats", "tasks")
 	require.NoError(t, err)
@@ -281,7 +284,7 @@ func TestNativeWorker(t *testing.T) {
 				}
 				return 0, err
 			}))
-			h, err := d.Start(ctx, e, 42, Options{ID: "native"})
+			h, err := d.Start(ctx, e, 42, models.Options{ID: "native"})
 			require.NoError(t, err)
 			dispatcher := make(chan error, 1)
 			go func() { dispatcher <- e.RunDispatcher(ctx) }()
@@ -332,7 +335,7 @@ func TestRecheckPreservesStepsAndReleasesClaim(t *testing.T) {
 		}
 		return v, nil
 	}))
-	h, err := d.Start(ctx, e, 7, Options{ID: "observe"})
+	h, err := d.Start(ctx, e, 7, models.Options{ID: "observe"})
 	require.NoError(t, err)
 	require.NoError(t, e.Resume(ctx, h.ID))
 	status, err := e.Status(ctx, h.ID)

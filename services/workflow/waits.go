@@ -1,4 +1,4 @@
-package workflows
+package workflow
 
 import (
 	"database/sql"
@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/freshost/goravel-workflows/contracts"
+	"github.com/freshost/goravel-workflows/models"
 )
 
 func (c *Context) cursor(topic string) int64 {
@@ -17,6 +18,7 @@ func (c *Context) cursor(topic string) int64 {
 	}
 	return seq
 }
+
 func WaitForSignal[T any](c *Context, key, topic string, timeout time.Duration) (T, error) {
 	if topic == "" {
 		panic("empty signal topic")
@@ -47,12 +49,12 @@ func WaitForSignal[T any](c *Context, key, topic string, timeout time.Duration) 
 }
 
 // Child starts once, even when the parent replays before the first join.
-func (d Definition[I, O]) Child(c *Context, in I, o Options) (Handle[O], error) {
-	a, err := contracts.NewRequest(d.Name, c.e.name, in, o)
+func (d Definition[I, O]) Child(c *Context, in I, o models.Options) (Handle[O], error) {
+	a, err := models.NewRequest(d.Name, c.e.name, in, o)
 	if err != nil {
 		return Handle[O]{}, err
 	}
-	if err = c.lease.Child(c, a); errors.Is(err, ErrConflict) {
+	if err = c.lease.Child(c, a); errors.Is(err, contracts.ErrConflict) {
 		return Handle[O]{}, err
 	}
 	must(err)

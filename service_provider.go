@@ -7,9 +7,9 @@ import (
 	"github.com/goravel/framework/contracts/binding"
 	"github.com/goravel/framework/contracts/console"
 	"github.com/goravel/framework/contracts/foundation"
-	"github.com/goravel/framework/contracts/queue"
 
 	"github.com/freshost/goravel-workflows/commands"
+	"github.com/freshost/goravel-workflows/services/workflow"
 )
 
 const (
@@ -24,16 +24,17 @@ type ServiceProvider struct{}
 func (*ServiceProvider) Relationship() binding.Relationship {
 	return binding.Relationship{Bindings: []string{Binding}, Dependencies: []string{binding.Config, binding.Orm, binding.Queue}}
 }
+
 func (*ServiceProvider) Register(app foundation.Application) {
 	App = app
-	app.Singleton(Binding, func(app foundation.Application) (any, error) { return newEngine(app) })
+	app.Singleton(Binding, func(app foundation.Application) (any, error) { return NewWorkflow(app) })
 }
 
 func (*ServiceProvider) Boot(app foundation.Application) {
 	app.Publishes(PackageName, map[string]string{
-		"setup/config/workflows.go": app.ConfigPath("workflows.go"),
+		"config/workflows.go": app.ConfigPath("workflows.go"),
 	})
-	run := func(fn func(*Engine, context.Context) error) func(console.Context) error {
+	run := func(fn func(*workflow.Engine, context.Context) error) func(console.Context) error {
 		return func(ctx console.Context) error {
 			e, err := Resolve(app)
 			if err != nil {
@@ -43,12 +44,12 @@ func (*ServiceProvider) Boot(app foundation.Application) {
 		}
 	}
 	app.Commands([]console.Command{
-		commands.NewMigrate(run((*Engine).Migrate)),
-		commands.NewDispatch(run((*Engine).RunDispatcher)),
+		commands.NewMigrate(run((*workflow.Engine).Migrate)),
+		commands.NewDispatch(run((*workflow.Engine).RunDispatcher)),
 	})
 }
 
-func Resolve(app foundation.Application) (*Engine, error) {
+func Resolve(app foundation.Application) (*workflow.Engine, error) {
 	if app == nil {
 		return nil, ErrNotRegistered
 	}
@@ -56,16 +57,9 @@ func Resolve(app foundation.Application) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	e, ok := value.(*Engine)
+	e, ok := value.(*workflow.Engine)
 	if !ok || e == nil {
 		return nil, fmt.Errorf("invalid workflow binding %T", value)
 	}
 	return e, nil
 }
-
-func (e *Engine) Worker() queue.Worker {
-	return e.queues.Worker(queue.Args{Connection: e.connection, Queue: e.name, Tries: 1})
-}
-
-// WithContext binds worker job execution to a host lifecycle before startup.
-func (e *Engine) WithContext(ctx context.Context) { e.base = ctx }

@@ -1,4 +1,4 @@
-package workflows
+package workflow
 
 import (
 	"context"
@@ -30,11 +30,14 @@ type testLog struct {
 }
 
 func (l testLog) WithContext(context.Context) log.Log { return l }
-func (l testLog) Errorf(format string, args ...any)   { l.t.Logf(format, args...) }
-func (l testLog) Warningf(format string, args ...any) { l.t.Logf(format, args...) }
-func (l testLog) Error(args ...any)                   { l.t.Log(args...) }
 
-func fixture(t *testing.T) (orm.Orm, q.Queue, *nats.Conn) {
+func (l testLog) Errorf(format string, args ...any) { l.t.Logf(format, args...) }
+
+func (l testLog) Warningf(format string, args ...any) { l.t.Logf(format, args...) }
+
+func (l testLog) Error(args ...any) { l.t.Log(args...) }
+
+func Fixture(t *testing.T) (orm.Orm, q.Queue, *nats.Conn) {
 	t.Helper()
 	if os.Getenv("WORKFLOWS_INTEGRATION") != "1" {
 		t.Skip("requires disposable PostgreSQL and JetStream")
@@ -82,11 +85,12 @@ func fixture(t *testing.T) (orm.Orm, q.Queue, *nats.Conn) {
 
 type probe struct{}
 
-func (probe) Signature() string   { return "probe" }
+func (probe) Signature() string { return "probe" }
+
 func (probe) Handle(...any) error { return nil }
 
 func TestQueueDrivers(t *testing.T) {
-	_, app, _ := fixture(t)
+	_, app, _ := Fixture(t)
 	app.Register([]q.Job{probe{}})
 	for _, name := range []string{"database", "nats"} {
 		d, err := app.Connection(name)

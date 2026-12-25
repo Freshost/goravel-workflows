@@ -4,17 +4,16 @@ package postgres
 import (
 	"context"
 	"database/sql"
-	_ "embed"
 	"errors"
 	"fmt"
 	"strings"
 
-	"github.com/freshost/goravel-workflows/contracts"
 	"github.com/goravel/framework/contracts/database/orm"
-)
 
-//go:embed migrations/001_workflows.sql
-var schema string
+	"github.com/freshost/goravel-workflows/contracts"
+	"github.com/freshost/goravel-workflows/migrations"
+	"github.com/freshost/goravel-workflows/models"
+)
 
 type Store struct {
 	db   *sql.DB
@@ -22,7 +21,8 @@ type Store struct {
 }
 
 func New(db *sql.DB, name string) *Store { return &Store{db, name} }
-func (s *Store) QueueName() string       { return s.name }
+
+func (s *Store) QueueName() string { return s.name }
 
 func (s *Store) Read(ctx context.Context, id, parent string) (string, []byte, error) {
 	var status string
@@ -31,14 +31,16 @@ func (s *Store) Read(ctx context.Context, id, parent string) (string, []byte, er
 	return status, data, err
 }
 
-func (s *Store) Create(ctx context.Context, req contracts.Request) error {
+func (s *Store) Create(ctx context.Context, req models.Request) error {
 	return insert(ctx, s.db, params(req, nil))
 }
-func params(r contracts.Request, parent any) []any {
+
+func params(r models.Request, parent any) []any {
 	return []any{r.ID, r.Workflow, r.Queue, r.Partition, r.Priority, string(r.Input), parent}
 }
+
 func (e *Store) Migrate(ctx context.Context) error {
-	_, err := e.db.ExecContext(ctx, schema)
+	_, err := e.db.ExecContext(ctx, migrations.PostgreSQL)
 	return err
 }
 
@@ -57,7 +59,7 @@ func bindPostgres(s string) string {
 	return s
 }
 
-func (e *Store) CreateTx(tx orm.Query, a contracts.Request) error {
+func (e *Store) CreateTx(tx orm.Query, a models.Request) error {
 	if tx == nil || !tx.InTransaction() || !strings.EqualFold(tx.Driver(), "postgresql") && !strings.EqualFold(tx.Driver(), "postgres") {
 		return errors.New("active PostgreSQL transaction required")
 	}

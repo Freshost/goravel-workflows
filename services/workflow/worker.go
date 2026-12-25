@@ -1,4 +1,4 @@
-package workflows
+package workflow
 
 import (
 	"context"
@@ -18,6 +18,7 @@ import (
 type wake struct{ e *Engine }
 
 func (j wake) Signature() string { return "workflows.resume." + j.e.name }
+
 func (j wake) Handle(args ...any) error {
 	if len(args) != 1 {
 		return errors.New("invalid wake-up")
@@ -121,3 +122,10 @@ func (e *Engine) Resume(ctx context.Context, id string) error {
 	defer func() { cancel(); <-done }()
 	return c.execute(fn, claim.Input)
 }
+
+func (e *Engine) Worker() queue.Worker {
+	return e.queues.Worker(queue.Args{Connection: e.connection, Queue: e.name, Tries: 1})
+}
+
+// WithContext binds worker job execution to a host lifecycle before startup.
+func (e *Engine) WithContext(ctx context.Context) { e.base = ctx }

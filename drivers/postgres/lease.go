@@ -17,9 +17,11 @@ type lease struct {
 func (l *lease) Renew(ctx context.Context, d time.Duration) error {
 	return l.update(ctx, "lease_until=clock_timestamp()+$3*interval '1 millisecond'", d.Milliseconds())
 }
+
 func (l *lease) Checkpoint(ctx context.Context, data []byte) error {
 	return l.update(ctx, "journal=$3::jsonb", string(data))
 }
+
 func (l *lease) Finish(ctx context.Context, data []byte, success bool) error {
 	if !success {
 		return l.update(ctx, "status='failed',lease_until=NULL")

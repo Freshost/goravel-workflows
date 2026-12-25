@@ -1,9 +1,11 @@
-package workflows
+package workflow
 
 import (
 	"context"
 	"encoding/json"
 	"time"
+
+	"github.com/freshost/goravel-workflows/contracts"
 )
 
 // Context is single-threaded. Start multiple children before awaiting their results.
@@ -11,7 +13,7 @@ type Context struct {
 	context.Context
 	ID      string
 	e       *Engine
-	lease   Lease
+	lease   contracts.Lease
 	seen    map[string]bool
 	journal map[string]record
 }
