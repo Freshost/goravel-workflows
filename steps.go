@@ -35,6 +35,18 @@ type pause struct {
 	at    time.Time
 	topic string
 }
+
+// RecheckAfter releases the worker until the next observation of durable
+// external state. Return it from a handler, never from a step callback.
+// Unlike Sleep it starts a fresh observation without adding journal entries.
+func RecheckAfter(delay time.Duration) error {
+	return recheck{delay}
+}
+
+type recheck struct{ delay time.Duration }
+
+func (recheck) Error() string { return "workflow awaiting another observation" }
+
 type abort struct{ err error }
 
 func must(err error) {
@@ -56,6 +68,9 @@ func (c *Context) execute(fn handler, input []byte) (err error) {
 		}
 	}()
 	out, runErr := fn(c, input)
+	if wait, ok := runErr.(recheck); ok {
+		return c.lease.Suspend(c, time.Now().Add(wait.delay), "", 0)
+	}
 	if runErr != nil {
 		return c.lease.Finish(c, nil, false)
 	}

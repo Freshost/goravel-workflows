@@ -298,3 +298,35 @@ func TestNativeWorker(t *testing.T) {
 		})
 	}
 }
+
+func TestRecheckPreservesStepsAndReleasesClaim(t *testing.T) {
+	e, _ := engine(t, "nats")
+	ctx := t.Context()
+	d := Definition[int, int]{"observe.v1"}
+	attempts, calls := 0, 0
+	require.NoError(t, d.Register(e, func(c *Context, n int) (int, error) {
+		v, err := Step(c, "start", Retry{}, func(context.Context) (int, error) { calls++; return n, nil })
+		if err != nil {
+			return 0, err
+		}
+		attempts++
+		if attempts < 2 {
+			return 0, RecheckAfter(time.Millisecond)
+		}
+		return v, nil
+	}))
+	h, err := d.Start(ctx, e, 7, Options{ID: "observe"})
+	require.NoError(t, err)
+	require.NoError(t, e.Resume(ctx, h.ID))
+	status, err := e.Status(ctx, h.ID)
+	require.NoError(t, err)
+	require.Equal(t, "waiting", status)
+	time.Sleep(5 * time.Millisecond)
+	require.NoError(t, e.Resume(ctx, h.ID))
+	wait, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	n, err := h.Result(wait)
+	require.NoError(t, err)
+	require.Equal(t, 7, n)
+	require.Equal(t, 1, calls)
+}
