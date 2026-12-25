@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/freshost/goravel-workflows/contracts"
@@ -125,8 +126,14 @@ func (c *Context) execute(fn handler, input []byte) (err error) {
 	if err != nil {
 		return c.fail("result_encoding")
 	}
-	c.event.State = "completed"
-	return c.lease.Finish(c, data, true)
+	err = c.lease.Finish(c, data, true)
+	if errors.Is(err, contracts.ErrInvalidPayload) {
+		return c.fail("result_encoding")
+	}
+	if err == nil {
+		c.event.State = "completed"
+	}
+	return err
 }
 
 func (c *Context) begin(key, kind string) record {
@@ -143,8 +150,14 @@ func (c *Context) begin(key, kind string) record {
 func (c *Context) save(key string, r record) {
 	c.journal[key] = r
 	b, err := json.Marshal(c.journal)
+	if err != nil {
+		panic(terminalFailure("checkpoint_encoding"))
+	}
+	err = c.lease.Checkpoint(c, b)
+	if errors.Is(err, contracts.ErrInvalidPayload) {
+		panic(terminalFailure("checkpoint_encoding"))
+	}
 	must(err)
-	must(c.lease.Checkpoint(c, b))
 }
 
 type terminalFailure string
@@ -229,7 +242,7 @@ func Step[T any](c *Context, key string, p Retry, fn func(context.Context) (T, e
 	}
 	data, marshalErr := json.Marshal(out)
 	if marshalErr != nil {
-		panic("unserializable result")
+		panic(terminalFailure("checkpoint_encoding"))
 	}
 	r.Data = data
 	c.save(key, r)
@@ -244,5 +257,64 @@ func Sleep(c *Context, key string, d time.Duration) {
 	}
 	if time.Now().Before(r.Until) {
 		panic(pause{at: r.Until})
+	}
+}
+
+// validJournal checks every checkpoint before any handler can cause side effects.
+// A missing kind or result must not turn a completed step into a fresh call.
+func (c *Context) validJournal() bool {
+	if c.journal == nil {
+		return false
+	}
+	for key, r := range c.journal {
+		if !r.valid(key) {
+			return false
+		}
+	}
+	return true
+}
+
+func (r record) valid(key string) bool {
+	if key == "" {
+		return r.Kind == "handler" && r.Attempts > 0 && r.Data == nil && r.Failure == "" && r.Signal == 0 && r.Until.IsZero()
+	}
+	if r.Kind == "step" {
+		if r.Attempts < 0 || r.Signal != 0 {
+			return false
+		}
+		// A pending retry has attempts but no result. Legacy results may omit Attempts.
+		if r.Data == nil {
+			return r.Attempts > 0 && r.Failure == ""
+		}
+		return r.Failure == "" || r.Failure == "failed" || r.Failure == "transient_exhausted"
+	}
+	if r.Attempts != 0 {
+		return false
+	}
+	if r.Kind == "sleep" {
+		return !r.Until.IsZero() && r.Data == nil && r.Failure == "" && r.Signal == 0
+	}
+	kind, name, _ := strings.Cut(r.Kind, ":")
+	if name == "" || (kind != "signal" && kind != "child") {
+		return false
+	}
+	if r.Data != nil {
+		if kind == "signal" {
+			return r.Signal > 0 && r.Failure == ""
+		}
+		return r.Signal == 0 && r.Failure == ""
+	}
+	if r.Signal != 0 {
+		return false
+	}
+	switch r.Failure {
+	case "":
+		return !r.Until.IsZero()
+	case "timeout":
+		return true
+	case "failed", "cancelled":
+		return kind == "child"
+	default:
+		return false
 	}
 }

@@ -6,11 +6,12 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/freshost/goravel-workflows/contracts"
 	"github.com/freshost/goravel-workflows/drivers/postgres"
 )
 
 func BenchmarkPostgresBatches(b *testing.B) {
-	const batchSize = 64
+	const batchSize = contracts.DueBatchSize
 	db, _, _ := Fixture(b)
 	ctx := b.Context()
 	store := postgres.New(db, "benchmark")

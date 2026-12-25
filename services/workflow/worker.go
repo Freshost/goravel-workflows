@@ -32,23 +32,33 @@ func (j wake) Handle(args ...any) error {
 	return j.e.Resume(j.e.base, id)
 }
 
+const maxBatchesPerCycle = 8
+
 // Dispatch reserves a short publication window. Even a successful publish is
 // retried if the worker never claims it. No transaction spans a broker call.
 func (e *Engine) Dispatch(ctx context.Context) error {
-	ids, err := e.Due(ctx)
-	if err != nil {
-		return err
-	}
-	var failure error
-	for _, id := range ids {
+	for range maxBatchesPerCycle {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := e.queues.Job(wake{e}, []queue.Arg{{Type: "string", Value: id}}).OnConnection(e.connection).OnQueue(e.name).Dispatch(); err != nil {
-			failure = err
+		ids, err := e.Due(ctx)
+		if err != nil {
+			return err
+		}
+		var failure error
+		for _, id := range ids {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := e.queues.Job(wake{e}, []queue.Arg{{Type: "string", Value: id}}).OnConnection(e.connection).OnQueue(e.name).Dispatch(); err != nil {
+				failure = err
+			}
+		}
+		if failure != nil || len(ids) < contracts.DueBatchSize {
+			return failure
 		}
 	}
-	return failure
+	return nil
 }
 
 // RunDispatcher owns its Goravel scheduler so stopping a worker never stops
@@ -59,6 +69,13 @@ func (e *Engine) RunDispatcher(ctx context.Context) error {
 	}
 	if e.RetentionDays < 0 || e.RetentionDays > 36500 {
 		return errors.New("invalid workflow retention")
+	}
+
+	pruner, ok := e.Store.(interface {
+		Prune(context.Context, time.Time) (int64, error)
+	})
+	if e.RetentionDays != 0 && !ok {
+		return errors.New("workflow store does not support retention")
 	}
 
 	dispatch := func() {
@@ -84,16 +101,19 @@ func (e *Engine) RunDispatcher(ctx context.Context) error {
 	}).EverySecond().SkipIfStillRunning().Name("workflows.dispatch." + e.name)
 	events := []schedulecontracts.Event{event}
 	if e.RetentionDays != 0 {
-
-		pruner, ok := e.Store.(interface {
-			Prune(context.Context, time.Time) (int64, error)
-		})
-		if !ok {
-			return errors.New("workflow store does not support retention")
-		}
 		prune := func() {
-			if _, err := pruner.Prune(ctx, time.Now().UTC().AddDate(0, 0, -e.RetentionDays)); err != nil && ctx.Err() == nil {
-				slog.Error("workflow history pruning failed", "queue", e.name, "error_type", fmt.Sprintf("%T", err))
+			cutoff := time.Now().UTC().AddDate(0, 0, -e.RetentionDays)
+			for range maxBatchesPerCycle {
+				if ctx.Err() != nil {
+					return
+				}
+				count, err := pruner.Prune(ctx, cutoff)
+				if err != nil && ctx.Err() == nil {
+					slog.Error("workflow history pruning failed", "queue", e.name, "error_type", fmt.Sprintf("%T", err))
+				}
+				if err != nil || count < contracts.PruneBatchSize {
+					return
+				}
 			}
 		}
 		prune()
@@ -155,7 +175,7 @@ func (e *Engine) Resume(ctx context.Context, id string) error {
 		if err == nil {
 			slog.Warn("workflow definition unavailable", "queue", e.name, "workflow", claim.Workflow)
 		}
-	case json.Unmarshal(claim.Journal, &c.journal) != nil || c.journal == nil:
+	case json.Unmarshal(claim.Journal, &c.journal) != nil || !c.validJournal():
 		err = c.fail("journal_decoding")
 	default:
 		err = c.execute(fn, claim.Input)

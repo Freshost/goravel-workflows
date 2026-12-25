@@ -58,15 +58,31 @@ func TestBrokerProbeAndAutomaticRetention(t *testing.T) {
 	checked, err := e.CheckBroker(ctx)
 	require.True(t, checked)
 	require.Error(t, err)
-	_, err = db.Query().Exec(`INSERT INTO gw_runs(id,workflow,queue,partition_key,priority,input,status,finished_at) VALUES('old','job','tasks','',0,'{}','completed',now()-interval '2 days')`)
+	_, err = db.Query().Exec(`INSERT INTO gw_runs(id,workflow,queue,partition_key,priority,input,status,finished_at) SELECT 'old-'||n,'job','tasks','',0,'{}','completed',now()-interval '2 days' FROM generate_series(1,501) AS n`)
 	require.NoError(t, err)
 	e.RetentionDays = 1
 	done := make(chan error, 1)
 	go func() { done <- e.RunDispatcher(ctx) }()
 	require.Eventually(t, func() bool {
-		h, err := e.Store.(contracts.Operations).Show(ctx, "old")
-		return err == nil && h.PrunedAt != nil
+		var count int
+		err := db.Query().Raw("SELECT count(*) FROM gw_runs WHERE pruned_at IS NOT NULL").Scan(&count)
+		return err == nil && count == 501
 	}, 3*time.Second, 50*time.Millisecond)
 	cancel()
 	require.ErrorIs(t, <-done, context.Canceled)
+}
+
+func TestDispatchDrainsBoundedBatches(t *testing.T) {
+	ctx := t.Context()
+	e, db := engine(t, "database")
+	const capacity = maxBatchesPerCycle * contracts.DueBatchSize
+	_, err := db.Query().Exec(`INSERT INTO gw_runs (id,workflow,queue,partition_key,priority,input)
+ SELECT 'run-'||n,'job','tasks','',0,'{}' FROM generate_series(1,?::int) AS n`, capacity+1)
+	require.NoError(t, err)
+	for _, want := range []int{capacity, capacity + 1} {
+		require.NoError(t, e.Dispatch(ctx))
+		var count int
+		require.NoError(t, db.Query().Raw("SELECT count(*) FROM jobs WHERE queue='tasks'").Scan(&count))
+		require.Equal(t, want, count)
+	}
 }

@@ -11,6 +11,12 @@ import (
 	"github.com/freshost/goravel-workflows/models"
 )
 
+// Full batches let the dispatcher continue draining a backlog in the same tick.
+const (
+	DueBatchSize   = 64
+	PruneBatchSize = 500
+)
+
 // Store is scoped to one delivery queue. Implementations must serialize claims,
 // fence expired leases and persist a pending wake-up with each new run.
 type Store interface {
@@ -48,6 +54,10 @@ type Claim struct {
 var ErrConflict = errors.New("workflow identity reused with different parameters")
 
 var ErrLostLease = errors.New("workflow lease lost")
+
+// ErrInvalidPayload means the store permanently rejected the checkpoint or
+// result without applying it. The engine may still fail the active lease.
+var ErrInvalidPayload = errors.New("workflow payload cannot be stored")
 
 // Operations is optional for stores without Artisan administration.
 type Operations interface {

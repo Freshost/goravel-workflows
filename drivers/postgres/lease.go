@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -24,7 +25,7 @@ func (l *lease) Renew(ctx context.Context, d time.Duration) error {
 }
 
 func (l *lease) Checkpoint(ctx context.Context, data []byte) error {
-	return l.update(ctx, map[string]any{"journal": string(data)})
+	return payloadError(l.update(ctx, map[string]any{"journal": string(data)}))
 }
 
 func (l *lease) Finish(ctx context.Context, data []byte, success bool) error {
@@ -32,8 +33,22 @@ func (l *lease) Finish(ctx context.Context, data []byte, success bool) error {
 	if success {
 		values["status"] = "completed"
 		values["output"] = string(data)
+		return payloadError(l.update(ctx, values))
 	}
 	return l.update(ctx, values)
+}
+
+// PostgreSQL rejects some valid JSON, including escaped NUL and numbers
+// outside the numeric range. The failed UPDATE leaves the prior journal intact.
+func payloadError(err error) error {
+	var state interface{ SQLState() string }
+	if errors.As(err, &state) {
+		switch state.SQLState() {
+		case "22P05", "22P02", "22021", "22003", "54000", "54001":
+			return contracts.ErrInvalidPayload
+		}
+	}
+	return err
 }
 
 func (l *lease) Fail(ctx context.Context, code string) error {
@@ -80,9 +95,9 @@ func (e *Store) Due(ctx context.Context) ([]string, error) {
 	var ids []string
 	err := e.db.WithContext(ctx).Query().Raw(`WITH batch AS (
  SELECT id FROM gw_runs r WHERE `+eligible+` AND dispatch_after<=now()
- ORDER BY dispatch_after,priority,seq LIMIT 64 FOR UPDATE SKIP LOCKED)
+ ORDER BY dispatch_after,priority,seq LIMIT ? FOR UPDATE SKIP LOCKED)
  UPDATE gw_runs SET dispatch_after=now()+interval '30 seconds'
- FROM batch WHERE gw_runs.id=batch.id RETURNING gw_runs.id`, e.name).Scan(&ids)
+ FROM batch WHERE gw_runs.id=batch.id RETURNING gw_runs.id`, e.name, contracts.DueBatchSize).Scan(&ids)
 	return ids, err
 }
 

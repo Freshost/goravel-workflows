@@ -16,6 +16,9 @@ func TestDecodeFailureIsTerminal(t *testing.T) {
 	d := Definition[string, bool]{"decode"}
 	require.NoError(t, d.Register(e, func(c *Context, mode string) (bool, error) {
 		switch mode {
+		case "journal", "missing-kind", "null-record", "missing-result", "unknown-failure":
+			t.Fatal("entered handler with corrupted journal")
+			return false, nil
 		case "step":
 			return Step(c, "saved", Retry{}, func(context.Context) (bool, error) {
 				t.Fatal("replayed the external action")
@@ -36,6 +39,10 @@ func TestDecodeFailureIsTerminal(t *testing.T) {
 		{"null", "signal_decoding", nil, ""},
 		{"input", "input_decoding", nil, ""},
 		{"journal", "journal_decoding", nil, "[]"},
+		{"missing-kind", "journal_decoding", nil, `{"saved":{}}`},
+		{"null-record", "journal_decoding", nil, `{"saved":null}`},
+		{"missing-result", "journal_decoding", nil, `{"saved":{"Kind":"step"}}`},
+		{"unknown-failure", "journal_decoding", nil, `{"saved":{"Kind":"step","Data":true,"Failure":"unknown"}}`},
 		{"step", "step_decoding", nil, `{"saved":{"Kind":"step","Data":"sensitive"}}`},
 		{"child", "child_decoding", nil, `{"saved":{"Kind":"child:child-id","Data":"sensitive"}}`},
 	} {
