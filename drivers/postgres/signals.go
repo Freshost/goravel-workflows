@@ -7,53 +7,52 @@ import (
 	"errors"
 	"time"
 
+	"github.com/goravel/framework/contracts/database/orm"
+	"github.com/goravel/framework/database/db"
+
 	"github.com/freshost/goravel-workflows/contracts"
 	"github.com/freshost/goravel-workflows/models"
 )
 
-func (l *lease) lock(ctx context.Context, tx *sql.Tx) error {
-	var ok bool
-	return tx.QueryRowContext(ctx, "SELECT true FROM gw_runs WHERE id=$1 AND generation=$2 AND status='running' AND lease_until>clock_timestamp() FOR UPDATE", l.id, l.gen).Scan(&ok)
+func (l *lease) lock(tx orm.Query) error {
+	var row struct{ ID string }
+	return findOne(l.active(tx).Select("id").LockForUpdate(), &row)
 }
 
 // Lock the same row as Signal before rechecking the inbox. This closes the
 // race between reading an empty inbox and committing a wait.
 func (l *lease) Suspend(ctx context.Context, at time.Time, topic string, seq int64) error {
-	tx, err := l.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err = l.lock(ctx, tx); err != nil {
-		return err
-	}
-	if topic != "" {
-		_, _, err = l.inbox(ctx, tx, topic, seq, at)
-		if err == nil {
-			at = time.Now()
-		} else if !errors.Is(err, sql.ErrNoRows) {
+	return l.db.WithContext(ctx).Transaction(func(tx orm.Query) error {
+		if err := l.lock(tx); err != nil {
 			return err
 		}
-	}
-	_, err = tx.ExecContext(ctx, "UPDATE gw_runs SET status='waiting',due=$2,dispatch_after=$2,wait_topic=$3,lease_until=NULL WHERE id=$1", l.id, at, topic)
-	if err != nil {
+		if topic != "" {
+			_, _, err := l.inbox(tx, topic, seq, at)
+			if err == nil {
+				at = time.Now()
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
+		_, err := tx.Table("gw_runs").Where("id", l.id).Update(map[string]any{
+			"status": "waiting", "due": at, "dispatch_after": at, "wait_topic": topic, "lease_until": nil,
+		})
 		return err
-	}
-	return tx.Commit()
-}
-
-type reader interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
+	})
 }
 
 func (l *lease) Receive(ctx context.Context, topic string, seq int64, until time.Time) (int64, []byte, error) {
-	return l.inbox(ctx, l.db, topic, seq, until)
+	return l.inbox(l.db.WithContext(ctx).Query(), topic, seq, until)
 }
 
-func (l *lease) inbox(ctx context.Context, db reader, topic string, seq int64, until time.Time) (int64, []byte, error) {
-	var data []byte
-	err := db.QueryRowContext(ctx, "SELECT seq,payload FROM gw_signals WHERE run_id=$1 AND topic=$2 AND seq>$3 AND received<=$4 ORDER BY seq LIMIT 1", l.id, topic, seq, until).Scan(&seq, &data)
-	return seq, data, err
+func (l *lease) inbox(q orm.Query, topic string, seq int64, until time.Time) (int64, []byte, error) {
+	var row struct {
+		Seq     int64
+		Payload []byte
+	}
+	err := findOne(q.Table("gw_signals").Select("seq", "payload").Where("run_id", l.id).Where("topic", topic).
+		Where("seq > ?", seq).Where("received <= ?", until).OrderBy("seq"), &row)
+	return row.Seq, row.Payload, err
 }
 
 func (e *Store) Signal(ctx context.Context, id, topic, key string, value any) error {
@@ -64,86 +63,61 @@ func (e *Store) Signal(ctx context.Context, id, topic, key string, value any) er
 	if err != nil {
 		return err
 	}
-	tx, err := e.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	var state string
-	if err = tx.QueryRowContext(ctx, "SELECT status FROM gw_runs WHERE id=$1 FOR UPDATE", id).Scan(&state); err != nil {
-		return err
-	}
-	var same bool
-	err = tx.QueryRowContext(ctx, "SELECT topic=$3 AND payload=$4::jsonb FROM gw_signals WHERE run_id=$1 AND key=$2", id, key, topic, string(data)).Scan(&same)
-	if err == nil {
-		if same {
-			return nil
+	return e.db.WithContext(ctx).Transaction(func(tx orm.Query) error {
+		var run struct{ Status string }
+		if err := findOne(tx.Table("gw_runs").Select("status").Where("id", id).LockForUpdate(), &run); err != nil {
+			return err
 		}
-		return contracts.ErrConflict
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
+		// Compare JSON in PostgreSQL so that object key order is irrelevant.
+		var prior struct{ Same bool }
+		err := findOne(tx.Table("gw_signals").SelectRaw("topic = ? AND payload = ?::jsonb AS same", topic, string(data)).
+			Where("run_id", id).Where("key", key), &prior)
+		if err == nil {
+			if prior.Same {
+				return nil
+			}
+			return contracts.ErrConflict
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if run.Status != "running" && run.Status != "waiting" && run.Status != "ready" {
+			return contracts.ErrConflict
+		}
+		if err := tx.Table("gw_signals").Create(map[string]any{"run_id": id, "key": key, "topic": topic, "payload": string(data)}); err != nil {
+			return err
+		}
+		_, err = tx.Table("gw_runs").Where("id", id).Where("wait_topic", topic).Update(map[string]any{"due": db.Raw("now()"), "dispatch_after": db.Raw("now()")})
 		return err
-	}
-	if state != "running" && state != "waiting" && state != "ready" {
-		return contracts.ErrConflict
-	}
-	if _, err = tx.ExecContext(ctx, "INSERT INTO gw_signals(run_id,key,topic,payload) VALUES($1,$2,$3,$4)", id, key, topic, string(data)); err != nil {
-		return err
-	}
-	if _, err = tx.ExecContext(ctx, "UPDATE gw_runs SET due=now(),dispatch_after=now() WHERE id=$1 AND wait_topic=$2", id, topic); err != nil {
-		return err
-	}
-	return tx.Commit()
+	})
 }
 
 func (l *lease) Child(ctx context.Context, r models.Request) error {
-	tx, err := l.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err = l.lock(ctx, tx); err != nil {
-		return err
-	}
-	if err = insert(ctx, tx, params(r, l.id)); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return l.db.WithContext(ctx).Transaction(func(tx orm.Query) error {
+		if err := l.lock(tx); err != nil {
+			return err
+		}
+		return insert(tx, r, l.id)
+	})
 }
 
-// Lock each generation of the tree before discovering its children. A racing
-// child insertion must hold its parent's row lock and cannot escape cancellation.
+// A child insert locks the parent. Cancel each generation before reading its children.
 func (e *Store) Cancel(ctx context.Context, id string, children bool) error {
-	tx, err := e.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	pending := []string{id}
-	for len(pending) > 0 {
-		id, pending = pending[0], pending[1:]
-		_, err = tx.ExecContext(ctx, "UPDATE gw_runs SET status='cancelled',lease_until=NULL WHERE id=$1 AND status IN ('ready','waiting','running')", id)
-		if err != nil {
-			return err
-		}
-		if !children {
-			break
-		}
-		rows, err := tx.QueryContext(ctx, "SELECT id FROM gw_runs WHERE parent=$1", id)
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var child string
-			if err = rows.Scan(&child); err != nil {
-				rows.Close()
+	return e.db.WithContext(ctx).Transaction(func(tx orm.Query) error {
+		pending := []string{id}
+		for len(pending) > 0 {
+			id, pending = pending[0], pending[1:]
+			_, err := tx.Table("gw_runs").Where("id", id).WhereIn("status", []any{"ready", "waiting", "running"}).
+				Update(map[string]any{"status": "cancelled", "lease_until": nil})
+			if err != nil || !children {
 				return err
 			}
-			pending = append(pending, child)
+			var ids []string
+			if err := tx.Table("gw_runs").Where("parent", id).Pluck("id", &ids); err != nil {
+				return err
+			}
+			pending = append(pending, ids...)
 		}
-		if err = rows.Err(); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
+		return nil
+	})
 }

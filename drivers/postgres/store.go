@@ -5,10 +5,10 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"strings"
 
 	"github.com/goravel/framework/contracts/database/orm"
+	frameworkerrors "github.com/goravel/framework/errors"
 
 	"github.com/freshost/goravel-workflows/contracts"
 	"github.com/freshost/goravel-workflows/migrations"
@@ -16,54 +16,61 @@ import (
 )
 
 type Store struct {
-	db   *sql.DB
+	db   orm.Orm
 	name string
 }
 
-func New(db *sql.DB, name string) *Store { return &Store{db, name} }
+func New(db orm.Orm, name string) *Store { return &Store{db, name} }
 
 func (s *Store) QueueName() string { return s.name }
 
-func (s *Store) Read(ctx context.Context, id, parent string) (string, []byte, error) {
-	var status string
-	var data []byte
-	err := s.db.QueryRowContext(ctx, "SELECT status,output FROM gw_runs WHERE id=$1 AND ($2='' OR parent=$2)", id, parent).Scan(&status, &data)
-	return status, data, err
-}
-
-func (s *Store) Create(ctx context.Context, req models.Request) error {
-	return insert(ctx, s.db, params(req, nil))
-}
-
-func params(r models.Request, parent any) []any {
-	return []any{r.ID, r.Workflow, r.Queue, r.Partition, r.Priority, string(r.Input), parent}
-}
-
-func (e *Store) Migrate(ctx context.Context) error {
-	_, err := e.db.ExecContext(ctx, migrations.PostgreSQL)
+// Preserve the Store contract for missing runs and empty inboxes.
+func findOne(q orm.Query, dest any) error {
+	err := q.Limit(1).FindOrFail(dest)
+	if errors.Is(err, frameworkerrors.OrmRecordNotFound) {
+		return sql.ErrNoRows
+	}
 	return err
 }
 
-// The run doubles as the transactional outbox row until terminal completion.
-const insertRun = `INSERT INTO gw_runs(id,workflow,queue,partition_key,priority,input,parent)
+func (s *Store) Read(ctx context.Context, id, parent string) (string, []byte, error) {
+	q := s.db.WithContext(ctx).Query().Table("gw_runs").Select("status", "output").Where("id", id)
+	if parent != "" {
+		q = q.Where("parent", parent)
+	}
+	var row struct {
+		Status string
+		Output []byte
+	}
+	err := findOne(q, &row)
+	return row.Status, row.Output, err
+}
+
+func (s *Store) Create(ctx context.Context, req models.Request) error {
+	return insert(s.db.WithContext(ctx).Query(), req, nil)
+}
+
+func (s *Store) Migrate(ctx context.Context) error {
+	_, err := s.db.WithContext(ctx).Query().Exec(migrations.PostgreSQL)
+	return err
+}
+
+func (s *Store) CreateTx(tx orm.Query, req models.Request) error {
+	if tx == nil || !tx.InTransaction() || !strings.EqualFold(tx.Driver(), "postgresql") && !strings.EqualFold(tx.Driver(), "postgres") {
+		return errors.New("active PostgreSQL transaction required")
+	}
+	return insert(tx, req, nil)
+}
+
+// Only an identical request may reuse a run ID. Compare and insert atomically.
+func insert(q orm.Query, r models.Request, parent any) error {
+	result, err := q.Exec(`INSERT INTO gw_runs(id,workflow,queue,partition_key,priority,input,parent)
  VALUES (?,?,?,?,?,?::jsonb,?)
  ON CONFLICT(id) DO UPDATE SET id=excluded.id WHERE
  (gw_runs.workflow,gw_runs.queue,gw_runs.partition_key,gw_runs.priority,gw_runs.input,gw_runs.parent)
  IS NOT DISTINCT FROM
- (excluded.workflow,excluded.queue,excluded.partition_key,excluded.priority,excluded.input,excluded.parent)`
-
-func bindPostgres(s string) string {
-	for i := 1; strings.Contains(s, "?"); i++ {
-		s = strings.Replace(s, "?", fmt.Sprintf("$%d", i), 1)
-	}
-	return s
-}
-
-func (e *Store) CreateTx(tx orm.Query, a models.Request) error {
-	if tx == nil || !tx.InTransaction() || !strings.EqualFold(tx.Driver(), "postgresql") && !strings.EqualFold(tx.Driver(), "postgres") {
-		return errors.New("active PostgreSQL transaction required")
-	}
-	result, err := tx.Exec(insertRun, params(a, nil)...)
+ (excluded.workflow,excluded.queue,excluded.partition_key,excluded.priority,excluded.input,excluded.parent)`,
+		r.ID, r.Workflow, r.Queue, r.Partition, r.Priority, string(r.Input), parent)
 	if err != nil {
 		return err
 	}
@@ -71,20 +78,4 @@ func (e *Store) CreateTx(tx orm.Query, a models.Request) error {
 		return contracts.ErrConflict
 	}
 	return nil
-}
-
-type executor interface {
-	ExecContext(context.Context, string, ...any) (sql.Result, error)
-}
-
-func insert(ctx context.Context, db executor, a []any) error {
-	res, err := db.ExecContext(ctx, bindPostgres(insertRun), a...)
-	if err != nil {
-		return err
-	}
-	n, err := res.RowsAffected()
-	if err == nil && n != 1 {
-		return contracts.ErrConflict
-	}
-	return err
 }

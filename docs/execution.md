@@ -4,7 +4,7 @@
 
 Use one database or isolated schema per application. Treat run IDs as unique across that schema, even across queues. Authorize every caller and scope IDs, partition keys and signal keys before handing them to the engine. Queue names identify a single delivery connection within a schema. Keep the queue, concurrency limit and registered versions consistent across workers. An omitted or zero limit permits unlimited active claims. Worker parallelism still follows Goravel configuration.
 
-Use one engine per queue. With the service provider, resolve the singleton during boot before consuming jobs. For additional queues call `workflow.New(pool, app.MakeQueue(), connection, queueName)` with the default ORM pool. Run `e.RunDispatcher(ctx)` for that queue and obtain its native consumer from `worker := e.Worker()`. Call `worker.Run()` in the worker process and `worker.Shutdown()` once on shutdown. Bind the execution context with `e.WithContext(ctx)` before starting if the host owns shutdown. Avoid starting another consumer of that queue without the same job registry.
+Use one engine per queue. With the service provider, resolve the singleton during boot before consuming jobs. For additional queues call `workflow.New(app.MakeOrm(), app.MakeQueue(), connection, queueName)` with the application ORM. Run `e.RunDispatcher(ctx)` for that queue and obtain its native consumer from `worker := e.Worker()`. Call `worker.Run()` in the worker process and `worker.Shutdown()` once on shutdown. Bind the execution context with `e.WithContext(ctx)` before starting if the host owns shutdown. Avoid starting another consumer of that queue without the same job registry.
 
 ## Transactions and recovery
 
@@ -44,6 +44,8 @@ The journal is stored as JSONB on each run. Keep inputs and results small and st
 ## Goravel integration
 
 The package follows [Goravel package development](https://www.goravel.dev/digging-deeper/package-development.html). The root provider owns the singleton, publishes the configuration and registers the Artisan commands. The facade uses the registered application. Prefer explicit resolution in application providers. The installer targets the Goravel 1.18 bootstrap layout. Uninstallation keeps customized configuration and all persisted data.
+
+The driver uses Goravel ORM for queries, locks and transactions. PostgreSQL-specific statements through `Raw` and `Exec` handle atomic claims, skip-locked batches, conditional inserts and schema creation. Use the same PostgreSQL connection for domain writes and workflow admission.
 
 The PostgreSQL implementation satisfies the [Store and Lease contracts](../contracts/store.go). Supply a custom implementation with `workflow.NewWithStore`. Store drivers must compare identity and input on duplicate creation, fail closed on unsupported caller transactions, and return `sql.ErrNoRows` for ineligible claims and absent signals. A lease is valid only for the claimed generation. The journal is an opaque JSON document. The signal cursor is the last consumed sequence for that topic. Queue drivers use the normal Goravel driver contract independently of storage.
 

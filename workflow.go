@@ -43,11 +43,7 @@ func NewWorkflow(app foundation.Application) (*workflow.Engine, error) {
 	if store == nil {
 		return nil, ErrMissingORM
 	}
-	db, err := store.DB()
-	if err != nil {
-		return nil, err
-	}
-	e, err := workflow.New(db, app.MakeQueue(), conn, name)
+	e, err := workflow.New(store, app.MakeQueue(), conn, name)
 	if err != nil {
 		return nil, err
 	}

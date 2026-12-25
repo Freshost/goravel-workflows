@@ -35,7 +35,7 @@ WORKFLOW_CONCURRENCY=4
 
 ## Imports
 
-The package layout changed before the first stable release. Keep the root import for provider registration. Import `services/workflow` for execution, `models` for `Options`, `Request`, `Schedule` and `Tick`, and `contracts` for `ErrConflict` and `ErrLostLease`. Use `postgres.New(db, queue)` from `drivers/postgres` for direct store access.
+The package layout changed before the first stable release. Keep the root import for provider registration. Import `services/workflow` for execution, `models` for `Options`, `Request`, `Schedule` and `Tick`, and `contracts` for `ErrConflict` and `ErrLostLease`. Use `postgres.New(app.MakeOrm(), queue)` from `drivers/postgres` for direct store access. Both `postgres.New` and `workflow.New` now accept a Goravel ORM instance.
 
 ## Example
 

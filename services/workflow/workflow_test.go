@@ -19,12 +19,10 @@ import (
 func engine(t *testing.T, connection string) (*Engine, orm.Orm) {
 	t.Helper()
 	store, queue, _ := Fixture(t)
-	pool, err := store.DB()
-	require.NoError(t, err)
-	e, err := New(pool, queue, connection, "tasks")
+	e, err := New(store, queue, connection, "tasks")
 	require.NoError(t, err)
 	require.NoError(t, e.Migrate(t.Context()))
-	_, err = pool.Exec("TRUNCATE gw_runs,gw_signals,gw_schedules")
+	_, err = store.Query().Exec("TRUNCATE gw_runs,gw_signals,gw_schedules")
 	require.NoError(t, err)
 	return e, store
 }
@@ -48,8 +46,7 @@ func TestRecovery(t *testing.T) {
 		t.Run(conn, func(t *testing.T) {
 			ctx := t.Context()
 			e, store := engine(t, conn)
-			db, dbErr := store.DB()
-			require.NoError(t, dbErr)
+			db := store.Query()
 			d := Definition[int, int]{"approval.v1"}
 			o := models.Options{ID: "first"}
 			rollback := errors.New("rollback")
@@ -85,7 +82,7 @@ func TestRecovery(t *testing.T) {
 			status, err := e.Status(ctx, h.ID)
 			require.NoError(t, err)
 			require.Equal(t, "waiting", status)
-			restarted, err := New(db, e.queues, conn, "tasks")
+			restarted, err := New(store, e.queues, conn, "tasks")
 			require.NoError(t, err)
 			require.NoError(t, d.Register(restarted, run))
 			for range 2 {
@@ -142,8 +139,7 @@ func TestPartitionRetryAndFailure(t *testing.T) {
 func TestFenceAndLimit(t *testing.T) {
 	ctx := t.Context()
 	e, store := engine(t, "database")
-	db, dbErr := store.DB()
-	require.NoError(t, dbErr)
+	db := store.Query()
 	e.Limit = 1
 	d := Definition[int, int]{"sum.v1"}
 	var calls atomic.Int32
@@ -168,8 +164,7 @@ func TestFenceAndLimit(t *testing.T) {
 func TestChildrenAndCancellation(t *testing.T) {
 	ctx := t.Context()
 	e, store := engine(t, "database")
-	db, dbErr := store.DB()
-	require.NoError(t, dbErr)
+	db := store.Query()
 	d := Definition[int, int]{"tree.v1"}
 	require.NoError(t, d.Register(e, func(c *Context, n int) (int, error) {
 		if n != 0 {
@@ -216,8 +211,7 @@ func TestChildrenAndCancellation(t *testing.T) {
 
 func TestCron(t *testing.T) {
 	e, store := engine(t, "database")
-	db, dbErr := store.DB()
-	require.NoError(t, dbErr)
+	db := store.Query()
 	ctx := t.Context()
 	s := models.Schedule{Name: "tenant.task", Workflow: "tick.v1", Expression: "0 8 * * *", Zone: "Europe/Prague", Input: json.RawMessage("42")}
 	require.NoError(t, e.Schedule(ctx, s))
@@ -229,7 +223,7 @@ func TestCron(t *testing.T) {
 	_, err = e.Due(ctx)
 	require.NoError(t, err)
 	var count int
-	require.NoError(t, db.QueryRow("SELECT count(*) FROM gw_runs").Scan(&count))
+	require.NoError(t, db.Raw("SELECT count(*) FROM gw_runs").Scan(&count))
 	require.Zero(t, count)
 	_, err = db.Exec("UPDATE gw_schedules SET next_at=date_trunc('minute',now())")
 	require.NoError(t, err)
@@ -237,7 +231,7 @@ func TestCron(t *testing.T) {
 	require.NoError(t, err)
 	_, err = e.Due(ctx)
 	require.NoError(t, err)
-	require.NoError(t, db.QueryRow("SELECT count(*) FROM gw_runs").Scan(&count))
+	require.NoError(t, db.Raw("SELECT count(*) FROM gw_runs").Scan(&count))
 	require.Equal(t, 1, count)
 	require.NoError(t, e.Unschedule(ctx, s.Name))
 }
@@ -245,14 +239,13 @@ func TestCron(t *testing.T) {
 func TestDisconnectedPublisher(t *testing.T) {
 	ctx := t.Context()
 	e, store := engine(t, "nats")
-	db, dbErr := store.DB()
-	require.NoError(t, dbErr)
+	db := store.Query()
 	d := Definition[int, int]{"outage.v1"}
 	_, err := d.Start(ctx, e, 1, models.Options{ID: "outage"})
 	require.NoError(t, err)
 	_, broken, nc := Fixture(t)
 	nc.Close()
-	offline, err := New(db, broken, "nats", "tasks")
+	offline, err := New(store, broken, "nats", "tasks")
 	require.NoError(t, err)
 	require.Error(t, offline.Dispatch(ctx))
 	state, err := e.Status(ctx, "outage")

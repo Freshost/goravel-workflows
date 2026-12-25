@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/goravel/framework/contracts/database/orm"
 	"github.com/robfig/cron/v3"
 
 	"github.com/freshost/goravel-workflows/models"
@@ -41,8 +42,8 @@ func (e *Store) Schedule(ctx context.Context, s models.Schedule) error {
 	if s.Input == nil {
 		s.Input = json.RawMessage("null")
 	}
-	_, err = e.db.ExecContext(ctx, `INSERT INTO gw_schedules(name,workflow,queue,expression,zone,input,next_at)
- VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(queue,name) DO UPDATE SET
+	_, err = e.db.WithContext(ctx).Query().Exec(`INSERT INTO gw_schedules(name,workflow,queue,expression,zone,input,next_at)
+ VALUES(?,?,?,?,?,?,?) ON CONFLICT(queue,name) DO UPDATE SET
  workflow=excluded.workflow,expression=excluded.expression,zone=excluded.zone,input=excluded.input,next_at=excluded.next_at
  WHERE gw_schedules.queue=excluded.queue AND (gw_schedules.workflow,gw_schedules.expression,gw_schedules.zone,gw_schedules.input)
  IS DISTINCT FROM (excluded.workflow,excluded.expression,excluded.zone,excluded.input)`, s.Name, s.Workflow, e.name, s.Expression, s.Zone, string(s.Input), next)
@@ -50,27 +51,15 @@ func (e *Store) Schedule(ctx context.Context, s models.Schedule) error {
 }
 
 func (e *Store) Unschedule(ctx context.Context, name string) error {
-	_, err := e.db.ExecContext(ctx, "DELETE FROM gw_schedules WHERE queue=$1 AND name=$2", e.name, name)
+	_, err := e.db.WithContext(ctx).Query().Table("gw_schedules").Where("queue", e.name).Where("name", name).Delete()
 	return err
 }
 
 func (e *Store) Schedules(ctx context.Context, prefix string) ([]models.Schedule, error) {
-	rows, err := e.db.QueryContext(ctx, "SELECT name,workflow,expression,zone,input,next_at FROM gw_schedules WHERE queue=$1 AND starts_with(name,$2) ORDER BY name", e.name, prefix)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
 	var list []models.Schedule
-	for rows.Next() {
-		var s models.Schedule
-		var data []byte
-		if err := rows.Scan(&s.Name, &s.Workflow, &s.Expression, &s.Zone, &data, &s.Next); err != nil {
-			return nil, err
-		}
-		s.Input = data
-		list = append(list, s)
-	}
-	return list, rows.Err()
+	err := e.db.WithContext(ctx).Query().Table("gw_schedules").Select("name", "workflow", "expression", "zone", "input", "next_at AS next").
+		Where("queue", e.name).Where("starts_with(name, ?)", prefix).OrderBy("name").Get(&list)
+	return list, err
 }
 
 func (e *Store) fire(ctx context.Context) error {
@@ -87,36 +76,38 @@ func (e *Store) fire(ctx context.Context) error {
 }
 
 func (e *Store) fireOne(ctx context.Context) error {
-	tx, err := e.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	var s models.Schedule
-	var now time.Time
-	var data []byte
-	err = tx.QueryRowContext(ctx, `SELECT name,workflow,expression,zone,input,next_at,now() FROM gw_schedules
- WHERE queue=$1 AND next_at<=now() ORDER BY next_at LIMIT 1 FOR UPDATE SKIP LOCKED`, e.name).Scan(&s.Name, &s.Workflow, &s.Expression, &s.Zone, &data, &s.Next, &now)
-	if err != nil {
-		return err
-	}
-	next, err := nextOccurrence(s, now)
-	if err != nil {
-		return err
-	}
-	// A missed tick is eligible only inside its original minute. Never replay a backlog.
-	if now.UTC().Truncate(time.Minute).Equal(s.Next.UTC().Truncate(time.Minute)) {
-		tick := models.Tick[json.RawMessage]{Name: s.Name, ScheduledTime: s.Next.UTC(), Input: data}
-		a, err := models.NewRequest(s.Workflow, e.name, tick, models.Options{ID: "cron:" + e.name + ":" + s.Name + ":" + s.Next.UTC().Format(time.RFC3339)})
+	return e.db.WithContext(ctx).Transaction(func(tx orm.Query) error {
+		var row struct {
+			Name, Workflow, Expression, Zone string
+			Input                            []byte
+			NextAt, CheckedAt                time.Time
+		}
+		err := tx.Raw(`SELECT name,workflow,expression,zone,input,next_at,now() AS checked_at FROM gw_schedules
+ WHERE queue=? AND next_at<=now() ORDER BY next_at LIMIT 1 FOR UPDATE SKIP LOCKED`, e.name).Scan(&row)
 		if err != nil {
 			return err
 		}
-		if err = insert(ctx, tx, params(a, nil)); err != nil {
+		if row.Name == "" {
+			return sql.ErrNoRows
+		}
+		now := row.CheckedAt
+		s := models.Schedule{Name: row.Name, Workflow: row.Workflow, Zone: row.Zone, Expression: row.Expression, Next: row.NextAt, Input: row.Input}
+		next, err := nextOccurrence(s, now)
+		if err != nil {
 			return err
 		}
-	}
-	if _, err = tx.ExecContext(ctx, "UPDATE gw_schedules SET next_at=$1 WHERE name=$2 AND queue=$3", next, s.Name, e.name); err != nil {
+		// A missed tick is eligible only inside its original minute. Never replay a backlog.
+		if now.UTC().Truncate(time.Minute).Equal(s.Next.UTC().Truncate(time.Minute)) {
+			tick := models.Tick[json.RawMessage]{Name: s.Name, ScheduledTime: s.Next.UTC(), Input: s.Input}
+			a, err := models.NewRequest(s.Workflow, e.name, tick, models.Options{ID: "cron:" + e.name + ":" + s.Name + ":" + s.Next.UTC().Format(time.RFC3339)})
+			if err != nil {
+				return err
+			}
+			if err = insert(tx, a, nil); err != nil {
+				return err
+			}
+		}
+		_, err = tx.Table("gw_schedules").Where("name", s.Name).Where("queue", e.name).Update("next_at", next)
 		return err
-	}
-	return tx.Commit()
+	})
 }

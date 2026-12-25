@@ -20,9 +20,7 @@ func TestWorkerProcessExit(t *testing.T) {
 	defer cancel()
 	child := os.Getenv("WORKFLOW_CRASH_CHILD") == "1"
 	store, queue, _ := Fixture(t)
-	pool, err := store.DB()
-	require.NoError(t, err)
-	e, err := New(pool, queue, "nats", "tasks")
+	e, err := New(store, queue, "nats", "tasks")
 	require.NoError(t, err)
 	e.lease = time.Second
 	d := Definition[int, int]{"recover.v1"}
@@ -46,7 +44,7 @@ func TestWorkerProcessExit(t *testing.T) {
 		t.Fatal("worker survived its crash point")
 	}
 	require.NoError(t, e.Migrate(ctx))
-	_, err = pool.Exec("TRUNCATE gw_runs,gw_signals,gw_schedules")
+	_, err = store.Query().Exec("TRUNCATE gw_runs,gw_signals,gw_schedules")
 	require.NoError(t, err)
 	h, err := d.Start(ctx, e, 40, models.Options{ID: "crash"})
 	require.NoError(t, err)
@@ -58,7 +56,7 @@ func TestWorkerProcessExit(t *testing.T) {
 	require.Equal(t, 77, exit.ExitCode(), string(output))
 	require.Eventually(t, func() bool {
 		var expired bool
-		return pool.QueryRow("SELECT lease_until < now() FROM gw_runs WHERE id='crash'").Scan(&expired) == nil && expired
+		return store.Query().Raw("SELECT lease_until < now() FROM gw_runs WHERE id='crash'").Scan(&expired) == nil && expired
 	}, 4*time.Second, 50*time.Millisecond)
 	deliver(t, e, false)
 	n, err := h.Result(ctx)

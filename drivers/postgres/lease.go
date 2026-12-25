@@ -5,33 +5,53 @@ import (
 	"database/sql"
 	"time"
 
+	"github.com/goravel/framework/contracts/database/orm"
+	"github.com/goravel/framework/database/db"
+
 	"github.com/freshost/goravel-workflows/contracts"
 )
 
 type lease struct {
-	db  *sql.DB
+	db  orm.Orm
 	id  string
 	gen int64
 }
 
 func (l *lease) Renew(ctx context.Context, d time.Duration) error {
-	return l.update(ctx, "lease_until=clock_timestamp()+$3*interval '1 millisecond'", d.Milliseconds())
+	return l.update(ctx, map[string]any{"lease_until": db.Raw("clock_timestamp()+?*interval '1 millisecond'", d.Milliseconds())})
 }
 
 func (l *lease) Checkpoint(ctx context.Context, data []byte) error {
-	return l.update(ctx, "journal=$3::jsonb", string(data))
+	return l.update(ctx, map[string]any{"journal": string(data)})
 }
 
 func (l *lease) Finish(ctx context.Context, data []byte, success bool) error {
-	if !success {
-		return l.update(ctx, "status='failed',lease_until=NULL")
+	values := map[string]any{"status": "failed", "lease_until": nil}
+	if success {
+		values["status"] = "completed"
+		values["output"] = string(data)
 	}
-	return l.update(ctx, "status='completed',output=$3::jsonb,lease_until=NULL", string(data))
+	return l.update(ctx, values)
+}
+
+func (l *lease) active(q orm.Query) orm.Query {
+	return q.Table("gw_runs").Where("id", l.id).Where("generation", l.gen).Where("status", "running").Where("lease_until > clock_timestamp()")
+}
+
+func (l *lease) update(ctx context.Context, values map[string]any) error {
+	result, err := l.active(l.db.WithContext(ctx).Query()).Update(values)
+	if err != nil {
+		return err
+	}
+	if result.RowsAffected != 1 {
+		return contracts.ErrLostLease
+	}
+	return nil
 }
 
 // A suspended partition head retains its place through retries. Claim rechecks
 // eligibility because broker ordering, duplicate deliveries and timing can vary.
-const eligible = `r.queue=$1 AND ((r.status IN ('ready','waiting') AND r.due<=now())
+const eligible = `r.queue=? AND ((r.status IN ('ready','waiting') AND r.due<=now())
  OR (r.status='running' AND r.lease_until<=now()))
  AND (r.partition_key='' OR NOT EXISTS(
  SELECT 1 FROM gw_runs p WHERE p.queue=r.queue AND p.partition_key=r.partition_key
@@ -42,60 +62,37 @@ func (e *Store) Due(ctx context.Context) ([]string, error) {
 	if err := e.fire(ctx); err != nil {
 		return nil, err
 	}
-	rows, err := e.db.QueryContext(ctx, `WITH batch AS (
+	var ids []string
+	err := e.db.WithContext(ctx).Query().Raw(`WITH batch AS (
  SELECT id FROM gw_runs r WHERE `+eligible+` AND dispatch_after<=now()
  ORDER BY dispatch_after,priority,seq LIMIT 64 FOR UPDATE SKIP LOCKED)
  UPDATE gw_runs SET dispatch_after=now()+interval '30 seconds'
- FROM batch WHERE gw_runs.id=batch.id RETURNING gw_runs.id`, e.name)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return ids, nil
+ FROM batch WHERE gw_runs.id=batch.id RETURNING gw_runs.id`, e.name).Scan(&ids)
+	return ids, err
 }
 
 func (e *Store) Claim(ctx context.Context, id string, limit int, ttl time.Duration) (*contracts.Claim, error) {
-	tx, err := e.db.BeginTx(ctx, nil)
+	var row struct {
+		Workflow       string
+		Input, Journal []byte
+		Generation     int64
+	}
+	err := e.db.WithContext(ctx).Transaction(func(tx orm.Query) error {
+		// Serialize only the admission decision across competing worker processes.
+		if _, err := tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended(?, 142))", e.name); err != nil {
+			return err
+		}
+		return tx.Raw(`UPDATE gw_runs r SET status='running',generation=generation+1,
+ lease_until=now()+?*interval '1 millisecond', wait_topic='' WHERE `+eligible+`
+ AND id=? AND (?::integer<=0 OR (SELECT count(*) FROM gw_runs WHERE queue=? AND status='running' AND lease_until>now())<?)
+ RETURNING workflow,input,journal,generation`, ttl.Milliseconds(), e.name, id, limit, e.name, limit).Scan(&row)
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
-	// Serialize only the admission decision across competing worker processes.
-	if _, err = tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 142))", e.name); err != nil {
-		return nil, err
+	// Raw.Scan leaves the destination empty if another worker won the claim.
+	if row.Generation == 0 {
+		return nil, sql.ErrNoRows
 	}
-	l := &lease{db: e.db, id: id}
-	var name string
-	var input, raw []byte
-	err = tx.QueryRowContext(ctx, `UPDATE gw_runs r SET status='running',generation=generation+1,
- lease_until=now()+$3*interval '1 millisecond', wait_topic='' WHERE `+eligible+`
- AND id=$2 AND ($4::integer<=0 OR (SELECT count(*) FROM gw_runs WHERE queue=$1 AND status='running' AND lease_until>now())<$4)
- RETURNING workflow,input,journal,generation`, e.name, id, ttl.Milliseconds(), limit).Scan(&name, &input, &raw, &l.gen)
-	if err != nil {
-		return nil, err
-	}
-	return &contracts.Claim{Lease: l, Workflow: name, Input: input, Journal: raw}, tx.Commit()
-}
-
-func (c *lease) update(ctx context.Context, set string, values ...any) error {
-	result, err := c.db.ExecContext(ctx, "UPDATE gw_runs SET "+set+" WHERE id=$1 AND generation=$2 AND status='running' AND lease_until>clock_timestamp()", append([]any{c.id, c.gen}, values...)...)
-	if err != nil {
-		return err
-	}
-	n, err := result.RowsAffected()
-	if err == nil && n != 1 {
-		return contracts.ErrLostLease
-	}
-	return err
+	return &contracts.Claim{Lease: &lease{db: e.db, id: id, gen: row.Generation}, Workflow: row.Workflow, Input: row.Input, Journal: row.Journal}, nil
 }

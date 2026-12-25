@@ -3,7 +3,6 @@ package workflow
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"time"
@@ -41,7 +40,7 @@ type Engine struct {
 	lease            time.Duration
 }
 
-func New(db *sql.DB, queues queue.Queue, connection, name string) (*Engine, error) {
+func New(db orm.Orm, queues queue.Queue, connection, name string) (*Engine, error) {
 	if db == nil {
 		return nil, errors.New("database required")
 	}
