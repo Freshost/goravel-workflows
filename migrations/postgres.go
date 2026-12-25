@@ -17,7 +17,7 @@ func Apply(ctx context.Context, db orm.Orm) error {
 	if err != nil {
 		return err
 	}
-	return db.WithContext(ctx).Transaction(func(tx orm.Query) error {
+	apply := func(tx orm.Query) error {
 		if _, err := tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended('goravel-workflows:migrations', 142))"); err != nil {
 			return err
 		}
@@ -45,5 +45,11 @@ func Apply(ctx context.Context, db orm.Orm) error {
 			}
 		}
 		return nil
-	})
+	}
+	db = db.WithContext(ctx)
+	// Goravel's migrator owns the transaction installed on the schema ORM.
+	if tx := db.Query(); tx.InTransaction() {
+		return apply(tx)
+	}
+	return db.Transaction(apply)
 }

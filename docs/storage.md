@@ -1,6 +1,6 @@
 # Storage and upgrades
 
-Run `./artisan workflows:migrate` before starting dispatchers and workers. The PostgreSQL driver serializes migrations with a transaction advisory lock and records each embedded filename in `gw_migrations`. The initial schema can be applied over the prior unversioned package schema. Add a new zero-padded SQL file for each upgrade, in lexical order. Never edit an applied migration. Back up the database before upgrading. There is no automatic downgrade.
+Run `./artisan workflows:migrate` before starting dispatchers and workers. The PostgreSQL driver serializes migrations with a transaction advisory lock and records each embedded filename in `gw_migrations`. Inside a Goravel migration, pass the schema ORM to the store. The caller retains commit and rollback ownership. The initial schema can be applied over the prior unversioned package schema. Add a new zero-padded SQL file for each upgrade, in lexical order. Never edit an applied migration. Back up the database before upgrading. There is no automatic downgrade.
 
 ## Custom stores
 

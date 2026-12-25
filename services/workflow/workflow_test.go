@@ -27,6 +27,20 @@ func engine(t *testing.T, connection string) (*Engine, orm.Orm) {
 	return e, store
 }
 
+func TestMigrationPreservesCallerTransaction(t *testing.T) {
+	e, db := engine(t, "database")
+	original := db.Query()
+	tx, err := original.Begin()
+	require.NoError(t, err)
+	defer db.SetQuery(original)
+	defer tx.Rollback()
+	db.SetQuery(tx)
+	require.NoError(t, e.Migrate(t.Context()))
+	_, err = tx.Exec("SELECT 1")
+	require.NoError(t, err)
+	require.NoError(t, tx.Rollback())
+}
+
 func deliver(t *testing.T, e *Engine, drop bool) {
 	t.Helper()
 	require.NoError(t, e.Dispatch(t.Context()))
