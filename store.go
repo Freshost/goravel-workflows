@@ -4,8 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"github.com/freshost/goravel-workflows/contracts"
 	"time"
+
+	"github.com/freshost/goravel-workflows/contracts"
 )
 
 type (

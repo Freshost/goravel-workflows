@@ -32,7 +32,9 @@ func newEngine(app foundation.Application) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	e.base = app.Context()
+	if ctx := app.Context(); ctx != nil {
+		e.WithContext(ctx)
+	}
 	e.Limit = cfg.GetInt("workflows.limit", 0)
 	if e.Limit < 0 {
 		return nil, ErrInvalidLimit

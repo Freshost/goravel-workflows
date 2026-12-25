@@ -4,6 +4,7 @@ import (
 	_ "embed"
 	"os"
 
+	contracts "github.com/goravel/framework/contracts/packages"
 	"github.com/goravel/framework/packages"
 	"github.com/goravel/framework/packages/modify"
 	"github.com/goravel/framework/support/path"
@@ -14,7 +15,10 @@ var config string
 
 func main() {
 	setup := packages.Setup(os.Args)
-	module := "workflows " + setup.Paths().Module().Import()
+	configure(setup, setup.Paths().Module().Import())
+}
+func configure(setup contracts.Setup, importPath string) {
+	module := "workflows " + importPath
 	provider := "&workflows.ServiceProvider{}"
 	target := path.Config("workflows.go")
 	setup.Install(

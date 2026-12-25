@@ -10,12 +10,12 @@ import (
 	"github.com/goravel/framework/config"
 	"github.com/goravel/framework/contracts/database/driver"
 	"github.com/goravel/framework/contracts/database/orm"
-	"github.com/goravel/framework/contracts/foundation"
 	"github.com/goravel/framework/contracts/log"
 	q "github.com/goravel/framework/contracts/queue"
 	"github.com/goravel/framework/database/db"
 	dbdriver "github.com/goravel/framework/database/driver"
 	frameworkorm "github.com/goravel/framework/database/orm"
+	"github.com/goravel/framework/foundation"
 	"github.com/goravel/framework/foundation/json"
 	"github.com/goravel/framework/queue"
 	"github.com/goravel/postgres"
@@ -34,11 +34,6 @@ func (l testLog) Errorf(format string, args ...any)   { l.t.Logf(format, args...
 func (l testLog) Warningf(format string, args ...any) { l.t.Logf(format, args...) }
 func (l testLog) Error(args ...any)                   { l.t.Log(args...) }
 
-// The PostgreSQL grammar resolves the JSON codec from its provider on every update.
-type testApp struct{ foundation.Application }
-
-func (testApp) GetJson() foundation.Json { return json.New() }
-
 func fixture(t *testing.T) (orm.Orm, q.Queue, *nats.Conn) {
 	t.Helper()
 	if os.Getenv("WORKFLOWS_INTEGRATION") != "1" {
@@ -46,7 +41,7 @@ func fixture(t *testing.T) (orm.Orm, q.Queue, *nats.Conn) {
 	}
 	t.Setenv("APP_KEY", "0123456789abcdef0123456789abcdef")
 	previous := postgres.App
-	postgres.App = testApp{}
+	postgres.App = foundation.NewApplication()
 	t.Cleanup(func() { postgres.App = previous })
 	c := config.NewApplication("")
 	c.Add("database", map[string]any{"default": "pg", "connections": map[string]any{"pg": map[string]any{

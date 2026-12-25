@@ -4,19 +4,25 @@ Replayable Go workflows for Goravel 1.18 with PostgreSQL and native asynchronous
 
 ## Setup
 
-1. Install `github.com/freshost/goravel-workflows` with Go 1.26. Register `&workflows.ServiceProvider{}` after the Goravel ORM and queue providers.
+In a Goravel 1.18 application with Go 1.26 and the standard bootstrap layout, run:
+
+```sh
+./artisan package:install github.com/freshost/goravel-workflows
+```
+
+The [installer](setup/setup.go) registers the provider and adds [config/workflows.go](setup/config/workflows.go). For a manual installation, add the module, import it as `workflows` and register `&workflows.ServiceProvider{}` after the ORM and queue providers. Publish the optional configuration with `./artisan vendor:publish --package=github.com/freshost/goravel-workflows`.
+
+1. Register the PostgreSQL and queue drivers.
 2. Configure PostgreSQL as the default database. Provision the native queue driver and its tables or stream and durable consumer. The package inherits `queue.default` and the selected connection's queue name. Override only what differs.
-3. Run `go run . artisan workflows:migrate` in your migration environment. An application can opt into schema creation on first resolution with `workflows.auto_migrate`.
-4. Register versioned definitions before starting workers. Run `artisan workflows:dispatch` and a native Goravel consumer for each queue. The dispatcher can run in multiple processes.
+3. Run `./artisan workflows:migrate` in your migration environment. An application can opt into schema creation on first resolution with `workflows.auto_migrate`.
+4. Register versioned definitions before starting workers. Run `./artisan workflows:dispatch` and a native Goravel consumer for each queue. The dispatcher can run in multiple processes.
 
 Example configuration for an existing NATS connection:
 
-```go
-config.Add("workflows", map[string]any{
-    "connection": "nats",
-    "queue":      "approvals",
-    "limit":      4,
-})
+```dotenv
+WORKFLOW_QUEUE_CONNECTION=nats
+WORKFLOW_QUEUE=approvals
+WORKFLOW_CONCURRENCY=4
 ```
 
 ## Example
@@ -31,6 +37,6 @@ func register(e *workflows.Engine) error {
 }
 ```
 
-Resolve the engine with `facades.Workflow(app)` from the package's `facades` subpackage. A producer calls `review.Start(ctx, e, input, workflows.Options{ID: id})` or `review.EnqueueInTransaction(e, tx, input, options)` inside an active Goravel transaction. An authorized caller sends `e.Signal(ctx, id, "answer", responseID, true)`. Retrieve the result with `workflows.Lookup[bool](e, id).Result(ctx)`.
+Resolve the engine with `facades.Workflow()` from the package's `facades` subpackage or `workflows.Resolve(app)` in a provider. A producer calls `review.Start(ctx, e, input, workflows.Options{ID: id})` or `review.EnqueueInTransaction(e, tx, input, options)` inside an active Goravel transaction. An authorized caller sends `e.Signal(ctx, id, "answer", responseID, true)`. Retrieve the result with `workflows.Lookup[bool](e, id).Result(ctx)`.
 
 See [execution and recovery](docs/execution.md) for retries, ordering, child workflows, scheduling, and operating limits. Development status is pre-release. The MIT license applies.
