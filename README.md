@@ -61,6 +61,6 @@ The [approval worker](examples/approval/approval.go) connects the producer, sign
 
 ## Operations
 
-Use `workflows:list` and `workflows:show` to inspect runs. Read [execution and recovery](docs/execution.md) before retrying, cancelling or compacting history. See [storage drivers and DBOS migration](docs/storage.md) for backend requirements.
+Run `./artisan workflows:status` for queue statistics and `./artisan workflows:health` for storage and job registration checks. Use `workflows:list` and `workflows:show` to inspect runs. Read [execution and recovery](docs/execution.md) before retrying, cancelling or compacting history. See [storage drivers and DBOS migration](docs/storage.md) for backend requirements.
 
 Licensed under MIT.

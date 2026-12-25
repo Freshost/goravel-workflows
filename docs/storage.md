@@ -2,6 +2,8 @@
 
 Run `./artisan workflows:migrate` before starting dispatchers and workers. The PostgreSQL driver serializes migrations with a transaction advisory lock and records each embedded filename in `gw_migrations`. Inside a Goravel migration, pass the schema ORM to the store. The caller retains commit and rollback ownership. The initial schema can be applied over the prior unversioned package schema. Add a new zero-padded SQL file for each upgrade, in lexical order. Never edit an applied migration. Back up the database before upgrading. There is no automatic downgrade.
 
+For v0.1.2, stop old workers and dispatchers, run `workflows:migrate` and restart on the new version. Migration 003 adds `wait_child` and `failure_code`. Older dispatchers cannot detect a finished child for a new wait.
+
 ## Custom stores
 
 Pass a queue-scoped [contracts.Store](../contracts/store.go) to `workflow.NewWithStore(store, app.MakeQueue(), connection)`. Changing only the Goravel queue driver needs no custom store. Implement these invariants using [PostgreSQL](../drivers/postgres) as a reference.
@@ -10,7 +12,8 @@ Pass a queue-scoped [contracts.Store](../contracts/store.go) to `workflow.NewWit
 - Reserve due deliveries temporarily. Reoffer lost deliveries. Serialize claims against queue concurrency and partition ordering. Return `sql.ErrNoRows` for ineligible claims. Scope reads, signals, scheduling, children and cancellation to the owning queue.
 - Return a generation-bound `contracts.Lease` with the input and opaque JSON journal. Fence every mutation after cancellation, expiry or reassignment with `contracts.ErrLostLease`. Persist checkpoints atomically. Wake waiting parents when children finish.
 - Deduplicate signals by run and key. Receive in sequence after the topic cursor through the deadline. Return `sql.ErrNoRows` when absent. Check the cursor again atomically when suspending to avoid losing a concurrent wake.
-- Implement `contracts.Operations` for optional administration. Exercise duplicate delivery, rollback, expired claims, cross-queue access and concurrent signals against the real backend before using it.
+- Implement `contracts.ChildWaiter` on leases to use durable joins. Check child terminal state during dispatch and claim, including completion racing suspension. Other drivers retain one-second polling. Implement `contracts.FailureRecorder` to store failure codes with terminal transitions.
+- Implement `contracts.Monitor` for status and health and `contracts.Operations` for optional administration. Exercise duplicate delivery, rollback, expired claims, cross-queue access and concurrent signals against the real backend before using it.
 
 ## Moving from DBOS
 

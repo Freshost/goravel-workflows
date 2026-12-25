@@ -78,19 +78,17 @@ func (h Handle[O]) Await(c *Context, key string, timeout time.Duration) (O, erro
 	case "failed", "cancelled":
 		r.Failure = state
 	default:
-		if _, ok := c.lease.(contracts.ChildWaiter); ok && (r.Until.IsZero() || time.Now().Before(r.Until)) {
-			deadline := r.Until
-			if deadline.IsZero() {
-				deadline = time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
+		now := time.Now()
+		if r.Until.IsZero() || now.Before(r.Until) {
+			if _, ok := c.lease.(contracts.ChildWaiter); ok {
+				deadline := r.Until
+				if deadline.IsZero() {
+					deadline = time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
+				}
+				panic(pause{at: deadline, child: h.ID})
 			}
-			panic(pause{at: deadline, child: h.ID})
-		}
-		next := time.Now().Add(time.Second)
-		if r.Until.IsZero() {
-			panic(pause{at: next})
-		}
-		if time.Now().Before(r.Until) {
-			if r.Until.Before(next) {
+			next := now.Add(time.Second)
+			if !r.Until.IsZero() && r.Until.Before(next) {
 				next = r.Until
 			}
 			panic(pause{at: next})

@@ -100,12 +100,13 @@ func (s *Store) Prune(ctx context.Context, before time.Time) (int64, error) {
 }
 
 func (s *Store) Snapshot(ctx context.Context) (models.QueueStatus, error) {
+	// Count the non-null failure column so a pre-003 schema fails the health check.
 	var status models.QueueStatus
 	err := s.db.WithContext(ctx).Query().Raw(`SELECT
  count(*) FILTER (WHERE status='ready') AS ready,
  count(*) FILTER (WHERE status='running') AS running,
  count(*) FILTER (WHERE status='waiting') AS waiting,
- count(*) FILTER (WHERE status='failed') AS failed,
+ count(failure_code) FILTER (WHERE status='failed') AS failed,
  count(*) FILTER (WHERE status='running' AND lease_until<=now()) AS expired_leases,
  COALESCE(floor(extract(epoch FROM now() - min(due) FILTER (WHERE status IN ('ready','waiting') AND due<=now()))),0)::bigint AS oldest_pending_seconds
  FROM gw_runs WHERE queue=? AND status IN ('ready','running','waiting','failed')`, s.name).Scan(&status)

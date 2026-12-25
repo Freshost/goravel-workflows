@@ -31,9 +31,9 @@ receipt, err := workflow.Step(c, "apply", workflow.Retry{
 })
 ```
 
-A retry budget of seven allows eight observed attempts. A crash before a checkpoint can repeat an external action. Pass a stable idempotency key and honor context cancellation. Store sanitized JSON results, including any failure details needed by a handler. The engine returns `ErrFailed` on a terminal step failure. A handler may persist a business failure and return a normal result. Handlers returning errors recognized by `workflow.IsTransient` release the worker for another attempt after five seconds. Steps use the same rule without spending their retry budget unless you supply `Retryable`. Supply a predicate for bounded network retries. Other unhandled errors and handler panics fail the run.
+A retry budget of seven allows eight observed attempts. A crash before a checkpoint can repeat an external action. Pass a stable idempotency key and honor context cancellation. Store sanitized JSON results, including any failure details needed by a handler. The engine returns `ErrFailed` on a terminal step failure. A handler may persist a business failure and return a normal result. For errors recognized by `workflow.IsTransient`, the handler has five automatic retries per run, five seconds apart. Each step using `Retry{}` gets the same independent budget. Positive `MaxRetries` or an explicit `Retryable` predicate selects the step policy instead. Use a predicate and zero retries to disable automatic step retries. Counters survive worker restarts. Explicit `RecheckAfter` waits use the application's deadline. Other unhandled errors and handler panics fail the run.
 
-Use `Sleep(c, key, duration)` and `WaitForSignal[T](c, key, topic, timeout)` to release the worker. A nonpositive signal timeout waits indefinitely. Signals are deduplicated by run and signal key and consumed in order per topic. Start parallel children with `definition.Child(c, input, options)` before calling each handle's `Await(c, key, timeout)`. Use a unique child ID per parent and step. `e.Cancel(ctx, id, true)` also cancels descendants. A cancellation fences writes immediately. In-flight code observes cancellation on lease refresh and external actions already accepted cannot be undone.
+Use `Sleep(c, key, duration)` and `WaitForSignal[T](c, key, topic, timeout)` to release the worker. A nonpositive signal timeout waits indefinitely. Signals are deduplicated by run and signal key and consumed in order per topic. Start parallel children with `definition.Child(c, input, options)` before calling each handle's `Await(c, key, timeout)`. Use a unique child ID per parent and step. PostgreSQL makes the parent eligible at its deadline or when the awaited child finishes, fails or is cancelled. The dispatcher checks this condition without replaying the parent on every tick. `e.Cancel(ctx, id, true)` also cancels descendants. A cancellation fences writes immediately. In-flight code observes cancellation on lease refresh and external actions already accepted cannot be undone.
 
 ## Scheduling and retention
 
@@ -56,6 +56,8 @@ For a long-running external job, checkpoint admission in a step and inspect the 
 Commands use the configured queue. Restrict command access to authorized operators. List and show return metadata without input, result or signal bodies.
 
 ```sh
+./artisan workflows:status
+./artisan workflows:health
 ./artisan workflows:list --limit=25
 ./artisan workflows:show --id=review-42
 ./artisan workflows:retry --id=review-42
@@ -63,6 +65,10 @@ Commands use the configured queue. Restrict command access to authorized operato
 ./artisan workflows:prune --days=30
 ```
 
-Retry accepts a failed root and reuses its ID, successful checkpoints, timers and consumed signals. It clears failed step entries. Check external effects first. Retry cannot undo child runs or reset application records. Cancel includes descendants. Use domain commands whenever application state must change with the run.
+`status` reports the connection, driver, store, queue, ready/running/waiting/failed counts, expired leases and oldest overdue ready or waiting age in seconds. Expired leases are included in running. Sleeping timers are excluded from pending age. `health` returns an error on storage query failure, unresolved queue or job registration, or expired leases. These checks do not publish messages or verify live broker delivery. Applications can call `e.Snapshot(ctx)` directly.
+
+`FailureCode` distinguishes handler errors, failed steps, exhausted transient retries, timeouts, cancelled dependencies, panics and output encoding errors. Check the step's `Failure` and `Attempts` for a failed step. Exception text and panic values are never included in these categories. Earlier runs can have an empty code.
+
+Retry accepts a failed root and reuses its ID, successful checkpoints, timers and consumed signals. It clears failed step entries, the handler retry counter and the failure code. Check external effects first. Retry cannot undo child runs or reset application records. Cancel includes descendants. Use domain commands whenever application state must change with the run.
 
 Prune compacts up to 500 old completed or cancelled runs per call. Repeat until the count reaches zero. It removes journals and signals while retaining the ID, input and outcome for deduplication and lookup. Failed runs remain available for retry. Compaction is irreversible and does not erase personal data from retained fields.

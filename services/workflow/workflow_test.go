@@ -44,8 +44,16 @@ func TestMigrationPreservesCallerTransaction(t *testing.T) {
 	require.NoError(t, err)
 	_, err = tx.Exec(`INSERT INTO gw_runs (id,workflow,queue,partition_key,priority,input,journal,status) VALUES ('legacy','sample','tasks','',0,'{}','{"first":{"Kind":"step","Data":42}}','completed')`)
 	require.NoError(t, err)
+	_, err = tx.Exec("SAVEPOINT before_probe")
+	require.NoError(t, err)
+	_, err = e.Snapshot(t.Context())
+	require.Error(t, err)
+	_, err = tx.Exec("ROLLBACK TO SAVEPOINT before_probe")
+	require.NoError(t, err)
 	require.NoError(t, e.Migrate(t.Context()))
 	require.NoError(t, e.Migrate(t.Context()))
+	_, err = e.Snapshot(t.Context())
+	require.NoError(t, err)
 	var preserved bool
 	require.NoError(t, tx.Raw("SELECT finished_at IS NOT NULL AND failure_code='' AND wait_child IS NULL AND journal->'first'->>'Data'='42' FROM gw_runs WHERE id='legacy'").Scan(&preserved))
 	require.True(t, preserved)
@@ -377,4 +385,36 @@ func TestRecheckPreservesStepsAndReleasesClaim(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 7, n)
 	require.Equal(t, 1, calls)
+}
+
+func TestChildCancelledBeforeParentSuspends(t *testing.T) {
+	ctx := t.Context()
+	e, _ := engine(t, "database")
+	d := Definition[int, bool]{"join.v1"}
+	require.NoError(t, d.Register(e, func(c *Context, _ int) (bool, error) {
+		h, err := d.Child(c, 1, models.Options{ID: "child"})
+		if err != nil {
+			return false, err
+		}
+		_, err = h.Await(c, "join", 0)
+		return errors.Is(err, ErrCancelled), nil
+	}))
+	h, err := d.Start(ctx, e, 0, models.Options{ID: "parent"})
+	require.NoError(t, err)
+	parent, err := e.Claim(ctx, h.ID, 0, e.lease)
+	require.NoError(t, err)
+	child, err := models.NewRequest(d.Name, e.QueueName(), 1, models.Options{ID: "child"})
+	require.NoError(t, err)
+	require.NoError(t, parent.Child(ctx, child))
+	require.NoError(t, e.Cancel(ctx, "child", false))
+	require.NoError(t, parent.Lease.(contracts.ChildWaiter).SuspendChild(ctx, "child", time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)))
+	ids, err := e.Due(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []string{h.ID}, ids)
+	require.NoError(t, e.Resume(ctx, h.ID))
+	wait, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	ok, err := h.Result(wait)
+	require.NoError(t, err)
+	require.True(t, ok)
 }
