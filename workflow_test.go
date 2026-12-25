@@ -1,0 +1,232 @@
+package workflows
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/goravel/framework/contracts/database/orm"
+	"github.com/stretchr/testify/require"
+)
+
+func engine(t *testing.T, connection string) (*Engine, orm.Orm) {
+	t.Helper()
+	store, queue := fixture(t)
+	pool, err := store.DB()
+	require.NoError(t, err)
+	e, err := New(pool, queue, connection, "tasks")
+	require.NoError(t, err)
+	require.NoError(t, e.Migrate(t.Context()))
+	_, err = pool.Exec("TRUNCATE gw_runs,gw_signals,gw_schedules")
+	require.NoError(t, err)
+	return e, store
+}
+
+func deliver(t *testing.T, e *Engine, drop bool) {
+	t.Helper()
+	require.NoError(t, e.Dispatch(t.Context()))
+	d, err := e.queues.Connection(e.connection)
+	require.NoError(t, err)
+	j, err := d.Pop(e.name)
+	require.NoError(t, err)
+	task := j.Task()
+	if !drop {
+		require.NoError(t, task.Job.Handle(task.Args[0].Value))
+	}
+	require.NoError(t, j.Delete())
+}
+
+func TestRecovery(t *testing.T) {
+	for _, conn := range []string{"database", "nats"} {
+		t.Run(conn, func(t *testing.T) {
+			ctx := t.Context()
+			e, store := engine(t, conn)
+			d := Definition[int, int]{"approval.v1"}
+			o := Options{ID: "first"}
+			rollback := errors.New("rollback")
+			err := store.Transaction(func(tx orm.Query) error {
+				_, err := d.EnqueueInTransaction(e, tx, 4, o)
+				if err != nil {
+					return err
+				}
+				return rollback
+			})
+			require.ErrorIs(t, err, rollback)
+			_, err = e.Status(ctx, o.ID)
+			require.ErrorIs(t, err, sql.ErrNoRows)
+			require.NoError(t, store.Transaction(func(tx orm.Query) error { _, err := d.EnqueueInTransaction(e, tx, 4, o); return err }))
+			h, err := d.Start(ctx, e, 4, o)
+			require.NoError(t, err)
+			_, err = d.Start(ctx, e, 5, o)
+			require.ErrorIs(t, err, ErrConflict)
+			var calls int
+			run := func(c *Context, in int) (int, error) {
+				n, err := Step(c, "once", Retry{}, func(context.Context) (int, error) { calls++; return in * 2, nil })
+				if err != nil {
+					return 0, err
+				}
+				value, err := WaitForSignal[int](c, "approval", "answer", time.Minute)
+				return n + value, err
+			}
+			require.NoError(t, d.Register(e, run))
+			deliver(t, e, true)
+			_, err = e.db.Exec("UPDATE gw_runs SET dispatch_after=now()")
+			require.NoError(t, err)
+			deliver(t, e, false)
+			status, err := e.Status(ctx, h.ID)
+			require.NoError(t, err)
+			require.Equal(t, "waiting", status)
+			restarted, err := New(e.db, e.queues, conn, "tasks")
+			require.NoError(t, err)
+			require.NoError(t, d.Register(restarted, run))
+			for range 2 {
+				require.NoError(t, restarted.Signal(ctx, h.ID, "answer", "reply", 2))
+			}
+			require.ErrorIs(t, restarted.Signal(ctx, h.ID, "answer", "reply", 3), ErrConflict)
+			deliver(t, restarted, false)
+			require.NoError(t, restarted.Resume(ctx, h.ID))
+			wait, stop := context.WithTimeout(ctx, time.Second)
+			defer stop()
+			result, err := h.Result(wait)
+			require.NoError(t, err)
+			require.Equal(t, 10, result)
+			require.Equal(t, 1, calls)
+		})
+	}
+}
+
+func TestPartitionRetryAndFailure(t *testing.T) {
+	ctx := t.Context()
+	e, _ := engine(t, "database")
+	d := Definition[string, string]{"ordered.v1"}
+	var order []string
+	transient := errors.New("temporary")
+	require.NoError(t, d.Register(e, func(c *Context, in string) (string, error) {
+		return Step(c, "apply", Retry{MaxRetries: 7, Base: time.Millisecond, Retryable: func(err error) bool { return err == transient }}, func(context.Context) (string, error) {
+			order = append(order, in)
+			if in == "create" {
+				if len(order) == 1 {
+					return "", transient
+				}
+				return "", errors.New("permanent")
+			}
+			return in, nil
+		})
+	}))
+	for i, id := range []string{"delete", "create"} {
+		_, err := d.Start(ctx, e, id, Options{ID: id, Partition: "zone", Priority: int64(2 - i)})
+		require.NoError(t, err)
+	}
+	for _, id := range []string{"delete", "create", "delete"} {
+		require.NoError(t, e.Resume(ctx, id))
+	}
+	require.Equal(t, []string{"create"}, order)
+	time.Sleep(5 * time.Millisecond)
+	require.NoError(t, e.Resume(ctx, "create"))
+	require.NoError(t, e.Resume(ctx, "delete"))
+	require.Equal(t, []string{"create", "create", "delete"}, order)
+	state, err := e.Status(ctx, "create")
+	require.NoError(t, err)
+	require.Equal(t, "failed", state)
+}
+
+func TestFenceAndLimit(t *testing.T) {
+	ctx := t.Context()
+	e, _ := engine(t, "database")
+	e.Limit = 1
+	d := Definition[int, int]{"sum.v1"}
+	var calls atomic.Int32
+	require.NoError(t, d.Register(e, func(c *Context, n int) (int, error) { calls.Add(1); return n, nil }))
+	for _, id := range []string{"a", "b"} {
+		_, err := d.Start(ctx, e, 1, Options{ID: id})
+		require.NoError(t, err)
+	}
+	stale, _, _, err := e.claim(ctx, "a")
+	require.NoError(t, err)
+	require.NoError(t, e.Resume(ctx, "a"))
+	require.NoError(t, e.Resume(ctx, "b"))
+	require.Zero(t, calls.Load())
+	_, err = e.db.Exec("UPDATE gw_runs SET lease_until=now() WHERE id='a'")
+	require.NoError(t, err)
+	require.NoError(t, e.Resume(ctx, "a"))
+	require.ErrorIs(t, stale.update(ctx, "status='failed'"), ErrLostLease)
+	require.NoError(t, e.Resume(ctx, "b"))
+	require.EqualValues(t, 2, calls.Load())
+}
+
+func TestChildrenAndCancellation(t *testing.T) {
+	ctx := t.Context()
+	e, _ := engine(t, "database")
+	d := Definition[int, int]{"tree.v1"}
+	require.NoError(t, d.Register(e, func(c *Context, n int) (int, error) {
+		if n != 0 {
+			return n, nil
+		}
+		a, err := d.Child(c, 1, Options{ID: c.ID + "a"})
+		if err != nil {
+			return 0, err
+		}
+		b, err := d.Child(c, 2, Options{ID: c.ID + "b"})
+		if err != nil {
+			return 0, err
+		}
+		x, err := a.Await(c, "a", time.Minute)
+		if err != nil {
+			return 0, err
+		}
+		y, err := b.Await(c, "b", time.Minute)
+		return x + y, err
+	}))
+	for _, id := range []string{"parent", "cancel"} {
+		_, err := d.Start(ctx, e, 0, Options{ID: id})
+		require.NoError(t, err)
+		require.NoError(t, e.Resume(ctx, id))
+	}
+	require.NoError(t, e.Cancel(ctx, "cancel", true))
+	for _, id := range []string{"cancel", "cancela", "cancelb"} {
+		state, err := e.Status(ctx, id)
+		require.NoError(t, err)
+		require.Equal(t, "cancelled", state)
+	}
+	for _, id := range []string{"parenta", "parentb"} {
+		require.NoError(t, e.Resume(ctx, id))
+	}
+	_, err := e.db.Exec("UPDATE gw_runs SET due=now() WHERE id='parent'")
+	require.NoError(t, err)
+	require.NoError(t, e.Resume(ctx, "parent"))
+	wait, stop := context.WithTimeout(ctx, time.Second)
+	defer stop()
+	result, err := Lookup[int](e, "parent").Result(wait)
+	require.NoError(t, err)
+	require.Equal(t, 3, result)
+}
+
+func TestCron(t *testing.T) {
+	e, _ := engine(t, "database")
+	ctx := t.Context()
+	s := Schedule{Name: "tenant.task", Workflow: "tick.v1", Expression: "0 8 * * *", Zone: "Europe/Prague", Input: json.RawMessage("42")}
+	next, err := s.next(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	require.NoError(t, err)
+	require.Equal(t, 7, next.Hour())
+	require.NoError(t, e.Schedule(ctx, s))
+	list, err := e.Schedules(ctx, "tenant.")
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	_, err = e.db.Exec("UPDATE gw_schedules SET next_at=now()-interval '2 hours'")
+	require.NoError(t, err)
+	require.NoError(t, e.fire(ctx))
+	var count int
+	require.NoError(t, e.db.QueryRow("SELECT count(*) FROM gw_runs").Scan(&count))
+	require.Zero(t, count)
+	_, err = e.db.Exec("UPDATE gw_schedules SET next_at=date_trunc('minute',now())")
+	require.NoError(t, err)
+	require.NoError(t, e.fire(ctx))
+	require.NoError(t, e.fire(ctx))
+	require.NoError(t, e.db.QueryRow("SELECT count(*) FROM gw_runs").Scan(&count))
+	require.Equal(t, 1, count)
+	require.NoError(t, e.Unschedule(ctx, s.Name))
+}
