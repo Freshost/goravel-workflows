@@ -6,6 +6,12 @@ Use one database or isolated schema per application. Treat run IDs as unique acr
 
 Use one engine per queue. With the service provider, resolve the singleton during boot before consuming jobs. For additional queues call `workflow.New(app.MakeOrm(), app.MakeQueue(), connection, queueName)` with the application ORM. Run `e.RunDispatcher(ctx)` for that queue and obtain its native consumer from `worker := e.Worker()`. Call `worker.Run()` in the worker process and `worker.Shutdown()` once on shutdown. Bind the execution context with `e.WithContext(ctx)` before starting if the host owns shutdown. Avoid starting another consumer of that queue without the same job registry.
 
+## Definition compatibility
+
+A definition name is the durable lookup key. The `.v1` suffix in examples is optional. Reuse the name for compatible code changes. If a change would reinterpret saved input or checkpoints, register a new name and keep the previous handler available until its runs finish. There is no automatic build hash or routing to a particular worker version.
+
+When a worker lacks a handler, it releases the claim, emits a waiting event and defers the run for one minute. PostgreSQL reports `definition_unavailable` in `workflows:show` until the next claim. Deploy the missing handler on all workers of that queue. Waiting preserves the partition and does not spend the handler retry budget. Custom stores can persist the same diagnostic with `contracts.DefinitionWaiter`.
+
 ## Transactions and recovery
 
 Use a stable operation ID for each logical run. Submitting the same input, name, queue, priority, partition and parent under the same ID is idempotent. A mismatch returns `contracts.ErrConflict`. For a business write, call `EnqueueInTransaction` in the same PostgreSQL database and schema and propagate any error to roll back. Returning from the call does not imply a commit. A separate connection cannot observe the pending dispatch until commit.
@@ -14,7 +20,7 @@ Use a stable operation ID for each logical run. Submitting the same input, name,
 
 An eligible row doubles as the outbox. The dispatcher reserves a 30-second publication window, then publishes outside the transaction. An unclaimed run becomes eligible again. An executing worker renews its 30-second lease every ten seconds. An expired or superseded worker cannot save a checkpoint. PostgreSQL remains authoritative on failed acknowledgements. Goravel's database queue may retain abandoned reservations after process death. Monitor queue storage separately.
 
-An empty partition permits independent runs. In each nonempty partition, the lowest numeric priority wins among queued runs, with sequence as the tie-breaker. A started run retains its partition through waits and retries. PostgreSQL rejects child creation in the same nonempty partition as its parent. Serialize related producers if concurrent uncommitted changes must have a defined order.
+An empty partition permits independent runs. In each nonempty partition, the lowest numeric priority wins among queued runs, with sequence as the tie-breaker. An active or waiting owner keeps its partition ahead of manual retries, including bulk retries. PostgreSQL rejects a child whose nonempty partition matches any ancestor. Avoid circular waits across independent trees. Serialize related producers if concurrent uncommitted changes must have a defined order.
 
 ## Replay rules
 
@@ -83,7 +89,7 @@ Pause blocks new claims across processes for this queue, including jobs already 
 
 Bulk retry applies the same eligibility rules as a single retry. The workflow filter is an exact versioned definition name. Omitting it retries every eligible failed root in the configured queue. An empty explicit filter is rejected. Review idempotency before running either command.
 
-Retry refuses histories with failed child joins or timed-out waits. Reconcile those external effects before deliberately submitting a new run with a new ID. Retry accepts a failed root and reuses its ID, successful checkpoints, timers and consumed signals. It clears failed step entries, the handler retry counter and the failure code. Check external effects first. Retry cannot undo child runs or reset application records. Cancel includes descendants. Use domain commands whenever application state must change with the run.
+Incompatible input, signal, step, child output or journal data ends the run with a category such as `signal_decoding`. JSON null is rejected for scalar destinations without a custom decoder. Use a pointer when null is a valid response. Both retry commands exclude decoding failures, failed child joins and timed-out waits. Reconcile those external effects before deliberately submitting a new run with a new ID. Retry accepts a failed root and reuses its ID, successful checkpoints, timers and consumed signals. It clears failed step entries, the handler retry counter and the failure code. Check external effects first. Retry cannot undo child runs or reset application records. Cancel includes descendants. Use domain commands whenever application state must change with the run.
 
 Prune compacts up to 500 old completed or cancelled runs per call. Repeat until the count reaches zero. It removes journals and signals while retaining the ID, input and outcome for deduplication and lookup. Failed runs remain available for retry. Compaction is irreversible and does not erase personal data from retained fields.
 
@@ -101,7 +107,7 @@ if err != nil {
 fake.AssertStarted(t, review.Name, "doc-7")
 ```
 
-The recorder supports admission via `Start` and `EnqueueInTransaction` on its default queue. It records the request immediately. Use integration tests for transaction rollback, queue delivery, workers and results. The fake has no global state.
+The recorder supports admission via `Start` and `EnqueueInTransaction` on its default queue. It records the request immediately. Use integration tests for transaction rollback, queue delivery, workers and results. The fake has no global state. Unsupported operations return `workflow.ErrFakeUnsupported`.
 
 Set the optional callback before starting workers.
 

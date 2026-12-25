@@ -23,7 +23,7 @@ The [installer](setup/setup.go) registers the provider and adds [config/workflow
 1. Register the PostgreSQL and queue drivers.
 2. Configure PostgreSQL as the default database. Provision the native queue driver and its tables or stream and durable consumer. The package inherits `queue.default` and the selected connection's queue name. Override only what differs.
 3. Run `./artisan workflows:migrate` in your migration environment. An application can opt into schema creation on first resolution with `workflows.auto_migrate`.
-4. Register versioned definitions before starting workers. Run `./artisan workflows:dispatch` and a native Goravel consumer for each queue. The dispatcher can run in multiple processes.
+4. Register [compatible definitions](docs/execution.md#definition-compatibility) before starting workers. Run `./artisan workflows:dispatch` and a native Goravel consumer for each queue. The dispatcher can run in multiple processes.
 
 Example configuration for an existing NATS connection:
 
