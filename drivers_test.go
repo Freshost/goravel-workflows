@@ -1,6 +1,9 @@
 package workflows
 
 import (
+	"context"
+	"github.com/goravel/framework/contracts/log"
+	dbdriver "github.com/goravel/framework/database/driver"
 	"os"
 	"testing"
 
@@ -20,6 +23,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type testLog struct {
+	log.Log
+	t *testing.T
+}
+
+func (l testLog) WithContext(context.Context) log.Log { return l }
+func (l testLog) Errorf(format string, args ...any)   { l.t.Logf(format, args...) }
+func (l testLog) Warningf(format string, args ...any) { l.t.Logf(format, args...) }
+func (l testLog) Error(args ...any)                   { l.t.Log(args...) }
+
 func fixture(t *testing.T) (orm.Orm, q.Queue, *nats.Conn) {
 	t.Helper()
 	if os.Getenv("WORKFLOWS_INTEGRATION") != "1" {
@@ -32,16 +45,17 @@ func fixture(t *testing.T) (orm.Orm, q.Queue, *nats.Conn) {
 		"via": func() (driver.Driver, error) { return postgres.NewPostgres(c, nil, nil, "pg"), nil },
 	}}})
 	c.Add("cache.stores.memory.driver", "memory")
-	cacheApp, err := cache.NewApplication(c, nil, "memory")
+	logger := testLog{t: t}
+	cacheApp, err := cache.NewApplication(c, logger, "memory")
 	require.NoError(t, err)
 	ctx := t.Context()
-	database, err := db.BuildDB(ctx, c, nil, "pg", nil)
+	database, err := db.BuildDB(ctx, c, logger, "pg", nil)
 	require.NoError(t, err)
-	store, err := frameworkorm.BuildOrm(ctx, c, "pg", nil, nil, nil)
+	store, err := frameworkorm.BuildOrm(ctx, c, "pg", logger, nil, nil)
 	require.NoError(t, err)
 	pool, err := store.DB()
 	require.NoError(t, err)
-	// Goravel owns and reuses the process-wide pool across test applications.
+	t.Cleanup(dbdriver.CloseConnections)
 	_, err = pool.Exec("CREATE TABLE IF NOT EXISTS jobs(id bigserial primary key,queue text,payload text,attempts int NOT NULL DEFAULT 0,reserved_at timestamp,available_at timestamp,created_at timestamp); TRUNCATE jobs")
 	require.NoError(t, err)
 	nc, err := nats.Connect(nats.DefaultURL)
@@ -59,7 +73,7 @@ func fixture(t *testing.T) (orm.Orm, q.Queue, *nats.Conn) {
 		"database": map[string]any{"driver": "database", "connection": "pg", "queue": "tasks"},
 		"nats":     map[string]any{"driver": "custom", "via": func() (q.Driver, error) { return goravelnats.NewQueue(js, "TEST", "test", jobs), nil }},
 	}})
-	return store, queue.NewApplication(queue.NewConfig(c), cacheApp, database, jobs, json.New(), nil), nc
+	return store, queue.NewApplication(queue.NewConfig(c), cacheApp, database, jobs, json.New(), logger), nc
 }
 
 type probe struct{}
