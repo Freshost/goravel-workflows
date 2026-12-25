@@ -30,7 +30,7 @@ func (m *MakeWorkflow) Handle(ctx console.Context) error {
 	if err := os.MkdirAll(m.Directory, 0755); err != nil {
 		return err
 	}
-	path := filepath.Join(m.Directory, slug+".go")
+	path := filepath.Join(m.Directory, slug+"_workflow.go")
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
 	if err != nil {
 		return err

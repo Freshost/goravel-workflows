@@ -1,7 +1,6 @@
 package workflow
 
 import (
-	"context"
 	"database/sql"
 	"errors"
 	"go/parser"
@@ -15,6 +14,7 @@ import (
 	"github.com/freshost/goravel-workflows/contracts"
 	"github.com/freshost/goravel-workflows/drivers/postgres"
 	"github.com/freshost/goravel-workflows/models"
+	frameworkconsole "github.com/goravel/framework/console"
 	"github.com/stretchr/testify/require"
 )
 
@@ -30,7 +30,7 @@ func TestWorkflowGenerator(t *testing.T) {
 	m := commands.MakeWorkflow{Directory: t.TempDir()}
 	args := &makeArgs{name: "ReviewDocument"}
 	require.NoError(t, m.Handle(args))
-	file := filepath.Join(m.Directory, "review_document.go")
+	file := filepath.Join(m.Directory, "review_document_workflow.go")
 	data, err := os.ReadFile(file)
 	require.NoError(t, err)
 	require.Contains(t, string(data), "RegisterReviewDocument")
@@ -60,7 +60,7 @@ func TestQueueControls(t *testing.T) {
 	e, db := engine(t, "database")
 	ops := e.Store.(contracts.Operations)
 	actions := commands.Operations(func() (contracts.Operations, error) { return ops, nil })
-	args := &cli{ctx: ctx}
+	args := &cli{ctx: ctx, Context: frameworkconsole.NewCliContext(ctx, nil, nil)}
 	call := func(cmd string) error {
 		for _, c := range actions {
 			if c.Signature() == "workflows:"+cmd {
@@ -73,7 +73,7 @@ func TestQueueControls(t *testing.T) {
  ('a','A','tasks','',0,'{}','failed'),('b','B','tasks','',0,'{}','failed'),('c','A','other','',0,'{}','failed')`)
 	require.NoError(t, err)
 	require.NoError(t, call("pause"))
-	t.Cleanup(func() { _ = call("resume") })
+	defer call("resume")
 	args.all = true
 	args.filter = "A"
 	args.id = "a"

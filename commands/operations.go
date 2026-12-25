@@ -48,6 +48,9 @@ func operation(name, description string, resolve func() (contracts.Operations, e
 				return errors.New("use --id or --all with an optional --workflow filter")
 			}
 			if all {
+				if cmd := ctx.Instance(); cmd != nil && workflow == "" && cmd.IsSet("workflow") {
+					return errors.New("empty workflow filter")
+				}
 				control, ok := store.(contracts.QueueControl)
 				if !ok {
 					return errors.New("store does not support bulk retry")
