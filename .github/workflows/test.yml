@@ -5,6 +5,9 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    env:
+      APP_KEY: '0123456789abcdef0123456789abcdef'
+      WORKFLOWS_INTEGRATION: '1'
     services:
       postgres:
         image: postgres:17-alpine
@@ -22,6 +25,5 @@ jobs:
       - name: Start JetStream
         run: docker run --detach --publish 127.0.0.1:4222:4222 nats:2.15.4-alpine -js
       - run: go test -mod=readonly -race -v -count=1 ./...
-        env:
-          APP_KEY: '0123456789abcdef0123456789abcdef'
-          WORKFLOWS_INTEGRATION: '1'
+      - name: Benchmark PostgreSQL workflow batches
+        run: go test -mod=readonly -run '^$' -bench '^BenchmarkPostgresBatches$' -benchtime=100x ./services/workflow

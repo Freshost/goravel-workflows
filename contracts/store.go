@@ -58,6 +58,11 @@ type Operations interface {
 	Cancel(context.Context, string, bool) error
 }
 
+// TimedReader reads the terminal timestamp in the same snapshot as the result.
+type TimedReader interface {
+	ReadWithFinishTime(ctx context.Context, id, parent string) (string, []byte, *time.Time, error)
+}
+
 // ChildWaiter allows stores to wake a parent on child termination or timeout.
 type ChildWaiter interface {
 	SuspendChild(ctx context.Context, id string, deadline time.Time) error

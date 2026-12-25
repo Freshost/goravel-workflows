@@ -116,7 +116,7 @@ func (h Handle[O]) Result(ctx context.Context) (O, error) {
 		}
 		switch status {
 		case "completed":
-			err = json.Unmarshal(data, &out)
+			err = unmarshalPayload(data, &out)
 			return out, err
 		case "cancelled":
 			return out, ErrCancelled

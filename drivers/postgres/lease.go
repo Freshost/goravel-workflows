@@ -28,7 +28,7 @@ func (l *lease) Checkpoint(ctx context.Context, data []byte) error {
 }
 
 func (l *lease) Finish(ctx context.Context, data []byte, success bool) error {
-	values := map[string]any{"status": "failed", "lease_until": nil, "finished_at": db.Raw("now()")}
+	values := map[string]any{"status": "failed", "lease_until": nil, "finished_at": db.Raw("clock_timestamp()")}
 	if success {
 		values["status"] = "completed"
 		values["output"] = string(data)
@@ -37,7 +37,7 @@ func (l *lease) Finish(ctx context.Context, data []byte, success bool) error {
 }
 
 func (l *lease) Fail(ctx context.Context, code string) error {
-	return l.update(ctx, map[string]any{"status": "failed", "failure_code": code, "lease_until": nil, "finished_at": db.Raw("now()")})
+	return l.update(ctx, map[string]any{"status": "failed", "failure_code": code, "lease_until": nil, "finished_at": db.Raw("clock_timestamp()")})
 }
 
 func (l *lease) SuspendChild(ctx context.Context, id string, deadline time.Time) error {

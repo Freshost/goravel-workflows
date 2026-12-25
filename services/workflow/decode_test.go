@@ -64,3 +64,28 @@ func TestDecodeFailureIsTerminal(t *testing.T) {
 	require.Zero(t, n)
 	require.Nil(t, decodePayload[*bool]([]byte("null"), "signal_decoding"))
 }
+
+type nullableResult struct{ Null bool }
+
+func (r *nullableResult) UnmarshalJSON(data []byte) error {
+	r.Null = string(data) == "null"
+	return nil
+}
+
+func TestHandleResultRespectsNullability(t *testing.T) {
+	ctx := t.Context()
+	e, _ := engine(t, "database")
+	d := Definition[int, *bool]{"nullable"}
+	require.NoError(t, d.Register(e, func(*Context, int) (*bool, error) { return nil, nil }))
+	h, err := d.Start(ctx, e, 1, models.Options{ID: "nullable"})
+	require.NoError(t, err)
+	require.NoError(t, e.Resume(ctx, h.ID))
+	ptr, err := h.Result(ctx)
+	require.NoError(t, err)
+	require.Nil(t, ptr)
+	_, err = Lookup[bool](e, h.ID).Result(ctx)
+	require.ErrorContains(t, err, "null")
+	result, err := Lookup[nullableResult](e, h.ID).Result(ctx)
+	require.NoError(t, err)
+	require.True(t, result.Null)
+}

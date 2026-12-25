@@ -84,7 +84,7 @@ func (c *Context) execute(fn handler, input []byte) (err error) {
 				return
 			}
 			err = c.lease.Suspend(c, v.at, v.topic, c.cursor(v.topic))
-		case decodeFailure:
+		case terminalFailure:
 			err = c.fail(string(v))
 		case abort:
 			err = v.err
@@ -147,27 +147,31 @@ func (c *Context) save(key string, r record) {
 	must(c.lease.Checkpoint(c, b))
 }
 
-type decodeFailure string
+type terminalFailure string
 
 // JSON null silently leaves scalar destinations at their zero value. A null
 // approval must not become a valid rejection. Respect custom JSON decoders.
-func decodePayload[T any](data []byte, failure decodeFailure) (out T) {
+func unmarshalPayload[T any](data []byte, out *T) error {
 	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
 		switch reflect.TypeFor[T]().Kind() {
 		case reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
 		default:
-			if _, ok := any(&out).(json.Unmarshaler); !ok {
-				panic(failure)
+			if _, ok := any(out).(json.Unmarshaler); !ok {
+				return &json.UnmarshalTypeError{Value: "null", Type: reflect.TypeFor[T]()}
 			}
 		}
 	}
-	if err := json.Unmarshal(data, &out); err != nil {
+	return json.Unmarshal(data, out)
+}
+
+func decodePayload[T any](data []byte, failure terminalFailure) (out T) {
+	if err := unmarshalPayload(data, &out); err != nil {
 		panic(failure)
 	}
 	return out
 }
 
-func decode[T any](r record, failure decodeFailure) (out T, err error) {
+func decode[T any](r record, failure terminalFailure) (out T, err error) {
 	if r.Data != nil {
 		out = decodePayload[T](r.Data, failure)
 	}

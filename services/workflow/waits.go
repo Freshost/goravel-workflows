@@ -70,12 +70,26 @@ func (h Handle[O]) Await(c *Context, key string, timeout time.Duration) (O, erro
 		r.Until = time.Now().Add(timeout)
 		c.save(key, r)
 	}
-	state, data, err := c.e.Read(c, h.ID, c.ID)
+	var state string
+	var data []byte
+	var finishedAt *time.Time
+	var err error
+	if reader, ok := c.e.Store.(contracts.TimedReader); ok {
+		state, data, finishedAt, err = reader.ReadWithFinishTime(c, h.ID, c.ID)
+	} else {
+		state, data, err = c.e.Read(c, h.ID, c.ID)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		panic(terminalFailure("child_not_found"))
+	}
 	must(err)
+	if !r.Until.IsZero() && finishedAt != nil && finishedAt.After(r.Until) {
+		state = "timeout"
+	}
 	switch state {
 	case "completed":
 		r.Data = data
-	case "failed", "cancelled":
+	case "failed", "cancelled", "timeout":
 		r.Failure = state
 	default:
 		now := time.Now()

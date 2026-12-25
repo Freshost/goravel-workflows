@@ -418,3 +418,66 @@ func TestChildCancelledBeforeParentSuspends(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 }
+
+func TestAwaitRequiresOwnChild(t *testing.T) {
+	ctx := t.Context()
+	e, _ := engine(t, "database")
+	d := Definition[string, bool]{"join"}
+	require.NoError(t, d.Register(e, func(c *Context, id string) (bool, error) {
+		return Lookup[bool](e, id).Await(c, "join", 0)
+	}))
+	ops := e.Store.(contracts.Operations)
+	for _, id := range []string{"missing", "parent-missing"} {
+		h, err := d.Start(ctx, e, id, models.Options{ID: "parent-" + id})
+		require.NoError(t, err)
+		require.NoError(t, e.Resume(ctx, h.ID))
+		require.NoError(t, e.Resume(ctx, h.ID))
+		history, err := ops.Show(ctx, h.ID)
+		require.NoError(t, err)
+		require.Equal(t, "failed", history.Status)
+		require.Equal(t, "child_not_found", history.FailureCode)
+		require.EqualValues(t, 1, history.Generation)
+		require.ErrorIs(t, ops.Retry(ctx, h.ID), contracts.ErrConflict)
+	}
+}
+
+func TestAwaitUsesChildFinishTime(t *testing.T) {
+	ctx := t.Context()
+	e, db := engine(t, "database")
+	d := Definition[string, bool]{"join"}
+	require.NoError(t, d.Register(e, func(c *Context, id string) (bool, error) {
+		if id == "" {
+			return true, nil
+		}
+		child, err := d.Child(c, "", models.Options{ID: id})
+		if err != nil {
+			return false, err
+		}
+		return child.Await(c, "join", time.Minute)
+	}))
+	deadline := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
+	for _, tc := range []struct {
+		id           string
+		offset       time.Duration
+		status, code string
+	}{
+		{"early", -time.Second, "completed", ""},
+		{"exact", 0, "completed", ""},
+		{"late", time.Second, "failed", "timeout"},
+	} {
+		h, err := d.Start(ctx, e, tc.id, models.Options{ID: "parent-" + tc.id})
+		require.NoError(t, err)
+		require.NoError(t, e.Resume(ctx, h.ID))
+		require.NoError(t, e.Resume(ctx, tc.id))
+		// Replay after both the deadline and child completion without sleeping.
+		_, err = db.Query().Exec("UPDATE gw_runs SET finished_at=? WHERE id=?", deadline.Add(tc.offset), tc.id)
+		require.NoError(t, err)
+		_, err = db.Query().Exec("UPDATE gw_runs SET journal=jsonb_set(journal,'{join,Until}',to_jsonb(?::text)), due=? WHERE id=?", deadline.Format(time.RFC3339), deadline, h.ID)
+		require.NoError(t, err)
+		require.NoError(t, e.Resume(ctx, h.ID))
+		history, err := e.Store.(contracts.Operations).Show(ctx, h.ID)
+		require.NoError(t, err)
+		require.Equal(t, tc.status, history.Status, tc.id)
+		require.Equal(t, tc.code, history.FailureCode, tc.id)
+	}
+}

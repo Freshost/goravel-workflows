@@ -26,7 +26,7 @@ import (
 
 type testLog struct {
 	log.Log
-	t *testing.T
+	t testing.TB
 }
 
 func (l testLog) WithContext(context.Context) log.Log { return l }
@@ -37,7 +37,7 @@ func (l testLog) Warningf(format string, args ...any) { l.t.Logf(format, args...
 
 func (l testLog) Error(args ...any) { l.t.Log(args...) }
 
-func Fixture(t *testing.T) (orm.Orm, q.Queue, *nats.Conn) {
+func Fixture(t testing.TB) (orm.Orm, q.Queue, *nats.Conn) {
 	t.Helper()
 	if os.Getenv("WORKFLOWS_INTEGRATION") != "1" {
 		t.Skip("requires disposable PostgreSQL and JetStream")

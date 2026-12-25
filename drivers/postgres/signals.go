@@ -143,7 +143,7 @@ func (e *Store) Cancel(ctx context.Context, id string, children bool) error {
 		for len(pending) > 0 {
 			id, pending = pending[0], pending[1:]
 			_, err := tx.Table("gw_runs").Where("queue", e.name).Where("id", id).WhereIn("status", []any{"ready", "waiting", "running"}).
-				Update(map[string]any{"status": "cancelled", "lease_until": nil, "finished_at": db.Raw("now()")})
+				Update(map[string]any{"status": "cancelled", "lease_until": nil, "finished_at": db.Raw("clock_timestamp()")})
 			if err != nil || !children {
 				return err
 			}

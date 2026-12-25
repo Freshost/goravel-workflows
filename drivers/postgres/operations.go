@@ -67,7 +67,7 @@ const retryRoots = `UPDATE gw_runs SET status='ready',
  journal=COALESCE((SELECT jsonb_object_agg(key,value) FROM jsonb_each(journal)
  WHERE key<>'' AND NOT (value->>'Kind'='step' AND COALESCE(value->>'Failure','') IN ('failed','transient_exhausted'))),'{}'::jsonb)
  WHERE queue=? AND status='failed' AND parent IS NULL AND pruned_at IS NULL
- AND failure_code NOT IN ('input_decoding','signal_decoding','child_decoding','step_decoding','journal_decoding')
+ AND failure_code NOT IN ('child_not_found','input_decoding','signal_decoding','child_decoding','step_decoding','journal_decoding')
  AND NOT EXISTS (SELECT 1 FROM jsonb_each(CASE WHEN jsonb_typeof(journal)='object' THEN journal ELSE '{}'::jsonb END) WHERE value->>'Kind'<>'step' AND COALESCE(value->>'Failure','')<>'')`
 
 // Retry preserves completed effects, timers and consumed signals. Child results

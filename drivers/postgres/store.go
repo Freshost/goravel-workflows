@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/goravel/framework/contracts/database/orm"
 	frameworkerrors "github.com/goravel/framework/errors"
@@ -34,16 +35,22 @@ func findOne(q orm.Query, dest any) error {
 }
 
 func (s *Store) Read(ctx context.Context, id, parent string) (string, []byte, error) {
-	q := s.db.WithContext(ctx).Query().Table("gw_runs").Select("status", "output").Where("queue", s.name).Where("id", id)
+	state, data, _, err := s.ReadWithFinishTime(ctx, id, parent)
+	return state, data, err
+}
+
+func (s *Store) ReadWithFinishTime(ctx context.Context, id, parent string) (string, []byte, *time.Time, error) {
+	q := s.db.WithContext(ctx).Query().Table("gw_runs").Select("status", "output", "finished_at").Where("queue", s.name).Where("id", id)
 	if parent != "" {
 		q = q.Where("parent", parent)
 	}
 	var row struct {
-		Status string
-		Output []byte
+		Status     string
+		Output     []byte
+		FinishedAt *time.Time
 	}
 	err := findOne(q, &row)
-	return row.Status, row.Output, err
+	return row.Status, row.Output, row.FinishedAt, err
 }
 
 func (s *Store) Create(ctx context.Context, req models.Request) error {
