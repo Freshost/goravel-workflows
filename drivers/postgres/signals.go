@@ -16,7 +16,11 @@ import (
 
 func (l *lease) lock(tx orm.Query) error {
 	var row struct{ ID string }
-	return findOne(l.active(tx).Select("id").LockForUpdate(), &row)
+	err := findOne(l.active(tx).Select("id").LockForUpdate(), &row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return contracts.ErrLostLease
+	}
+	return err
 }
 
 // Lock the same row as Signal before rechecking the inbox. This closes the
@@ -42,7 +46,17 @@ func (l *lease) Suspend(ctx context.Context, at time.Time, topic string, seq int
 }
 
 func (l *lease) Receive(ctx context.Context, topic string, seq int64, until time.Time) (int64, []byte, error) {
-	return l.inbox(l.db.WithContext(ctx).Query(), topic, seq, until)
+	var n int64
+	var data []byte
+	err := l.db.WithContext(ctx).Transaction(func(tx orm.Query) error {
+		if err := l.lock(tx); err != nil {
+			return err
+		}
+		var err error
+		n, data, err = l.inbox(tx, topic, seq, until)
+		return err
+	})
+	return n, data, err
 }
 
 func (l *lease) inbox(q orm.Query, topic string, seq int64, until time.Time) (int64, []byte, error) {

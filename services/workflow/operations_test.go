@@ -39,7 +39,7 @@ func TestAdministration(t *testing.T) {
 	require.NoError(t, e.Migrate(ctx))
 	var versions int
 	require.NoError(t, orm.Query().Raw("SELECT count(*) FROM gw_migrations").Scan(&versions))
-	require.Equal(t, 2, versions)
+	require.Equal(t, 3, versions)
 	store := e.Store.(contracts.Operations)
 	actions := commands.Operations(func() (contracts.Operations, error) { return store, nil })
 	run := func(name, id string) string {
@@ -187,4 +187,68 @@ func TestTwoNativeWorkersShareOneClaim(t *testing.T) {
 	_, err = h.Result(ctx)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, calls.Load())
+}
+
+func TestBoundedRecovery(t *testing.T) {
+	ctx := t.Context()
+	e, db := engine(t, "database")
+	ops := e.Store.(contracts.Operations)
+	d := Definition[string, bool]{"errors.v1"}
+	require.NoError(t, d.Register(e, func(c *Context, mode string) (bool, error) {
+		switch mode {
+		case "handler":
+			return false, driver.ErrBadConn
+		case "panic":
+			panic("sensitive")
+		case "domain":
+			return false, errors.New("sensitive")
+		}
+		return Step(c, "request", Retry{}, func(context.Context) (bool, error) { return false, driver.ErrBadConn })
+	}))
+	for _, mode := range []string{"handler", "step", "panic", "domain"} {
+		_, err := d.Start(ctx, e, mode, models.Options{ID: mode})
+		require.NoError(t, err)
+		for range 6 {
+			_, err = db.Query().Exec("UPDATE gw_runs SET due=now() WHERE id=?", mode)
+			require.NoError(t, err)
+			require.NoError(t, e.Resume(ctx, mode))
+		}
+		h, err := ops.Show(ctx, mode)
+		require.NoError(t, err)
+		require.Equal(t, "failed", h.Status)
+		require.Equal(t, map[string]string{"handler": "transient_exhausted", "step": "step_failed", "panic": "panic", "domain": "handler_error"}[mode], h.FailureCode)
+		if mode == "step" {
+			require.Len(t, h.Steps, 1)
+			require.Equal(t, "transient_exhausted", h.Steps[0].Failure)
+			require.Equal(t, 6, h.Steps[0].Attempts)
+		}
+		if mode == "step" || mode == "handler" {
+			require.EqualValues(t, 6, h.Generation)
+			require.NoError(t, ops.Retry(ctx, mode))
+			require.NoError(t, e.Resume(ctx, mode))
+			h, err = ops.Show(ctx, mode)
+			require.NoError(t, err)
+			require.Equal(t, "waiting", h.Status)
+			require.Empty(t, h.FailureCode)
+		}
+	}
+}
+
+func TestMonitoring(t *testing.T) {
+	ctx := t.Context()
+	e, db := engine(t, "nats")
+	d := Definition[int, int]{"probe.v1"}
+	_, err := d.Start(ctx, e, 1, models.Options{ID: "check"})
+	require.NoError(t, err)
+	cmds := commands.Monitor(func() (contracts.Monitor, error) { return e, nil })
+	out := &cli{ctx: ctx}
+	require.NoError(t, cmds[0].Handle(out))
+	require.Contains(t, out.line, `"Ready": 1`)
+	require.Contains(t, out.line, `"Connection": "nats"`)
+	require.NoError(t, cmds[1].Handle(out))
+	_, err = e.Claim(ctx, "check", 0, time.Minute)
+	require.NoError(t, err)
+	_, err = db.Query().Exec("UPDATE gw_runs SET lease_until=now() WHERE id='check'")
+	require.NoError(t, err)
+	require.ErrorContains(t, cmds[1].Handle(out), "expired")
 }

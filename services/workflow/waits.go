@@ -37,7 +37,7 @@ func WaitForSignal[T any](c *Context, key, topic string, timeout time.Duration) 
 	seq, data, err := c.lease.Receive(c, topic, c.cursor(topic), r.Until)
 	if errors.Is(err, sql.ErrNoRows) {
 		if time.Now().Before(r.Until) {
-			panic(pause{r.Until, topic})
+			panic(pause{at: r.Until, topic: topic})
 		}
 		r.Failure = "timeout"
 	} else {
@@ -78,6 +78,13 @@ func (h Handle[O]) Await(c *Context, key string, timeout time.Duration) (O, erro
 	case "failed", "cancelled":
 		r.Failure = state
 	default:
+		if _, ok := c.lease.(contracts.ChildWaiter); ok && (r.Until.IsZero() || time.Now().Before(r.Until)) {
+			deadline := r.Until
+			if deadline.IsZero() {
+				deadline = time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
+			}
+			panic(pause{at: deadline, child: h.ID})
+		}
 		next := time.Now().Add(time.Second)
 		if r.Until.IsZero() {
 			panic(pause{at: next})

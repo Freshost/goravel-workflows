@@ -13,7 +13,7 @@ import (
 	"github.com/freshost/goravel-workflows/models"
 )
 
-// Exit a separate process after its first checkpoint. The next worker must
+// Exit mid-step after an external write and before its checkpoint. The next worker must
 // continue without repeating the side effect, even without an acknowledgement.
 func TestWorkerProcessExit(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -34,17 +34,24 @@ func TestWorkerProcessExit(t *testing.T) {
 		if err != nil {
 			return 0, err
 		}
-		if child {
-			os.Exit(77)
-		}
-		return n + 1, nil
+		return Step(c, "second", Retry{}, func(context.Context) (int, error) {
+			// The external service deduplicates a replay after losing its acknowledgement.
+			_, err := store.Query().Exec("INSERT INTO crash_receipts(id) VALUES (?) ON CONFLICT DO NOTHING", c.ID+"/second")
+			if err != nil {
+				return 0, err
+			}
+			if child {
+				os.Exit(77)
+			}
+			return n + 1, nil
+		})
 	}))
 	if child {
 		require.NoError(t, e.Resume(ctx, "crash"))
 		t.Fatal("worker survived its crash point")
 	}
 	require.NoError(t, e.Migrate(ctx))
-	_, err = store.Query().Exec("TRUNCATE gw_runs,gw_signals,gw_schedules")
+	_, err = store.Query().Exec("CREATE TABLE IF NOT EXISTS crash_receipts(id text PRIMARY KEY); TRUNCATE gw_runs,gw_signals,gw_schedules,crash_receipts")
 	require.NoError(t, err)
 	h, err := d.Start(ctx, e, 40, models.Options{ID: "crash"})
 	require.NoError(t, err)
@@ -54,6 +61,9 @@ func TestWorkerProcessExit(t *testing.T) {
 	var exit *exec.ExitError
 	require.ErrorAs(t, err, &exit, string(output))
 	require.Equal(t, 77, exit.ExitCode(), string(output))
+	var count int
+	require.NoError(t, store.Query().Raw("SELECT count(*) FROM crash_receipts").Scan(&count))
+	require.Equal(t, 1, count)
 	require.Eventually(t, func() bool {
 		var expired bool
 		return store.Query().Raw("SELECT lease_until < now() FROM gw_runs WHERE id='crash'").Scan(&expired) == nil && expired
@@ -62,4 +72,6 @@ func TestWorkerProcessExit(t *testing.T) {
 	n, err := h.Result(ctx)
 	require.NoError(t, err)
 	require.Equal(t, 42, n)
+	require.NoError(t, store.Query().Raw("SELECT count(*) FROM crash_receipts").Scan(&count))
+	require.Equal(t, 1, count)
 }

@@ -22,7 +22,7 @@ func (s *Store) List(ctx context.Context, limit int) ([]models.Run, error) {
 	}
 	var runs []models.Run
 	err := s.db.WithContext(ctx).Query().Table("gw_runs").
-		Select("id", "workflow", "status", "generation", "due", "finished_at", "pruned_at").
+		Select("id", "workflow", "status", "failure_code", "generation", "due", "finished_at", "pruned_at").
 		Where("queue", s.name).OrderByDesc("seq").Limit(limit).Get(&runs)
 	return runs, err
 }
@@ -33,7 +33,7 @@ func (s *Store) Show(ctx context.Context, id string) (models.History, error) {
 		Journal []byte
 	}
 	if err := findOne(s.db.WithContext(ctx).Query().Table("gw_runs").
-		Select("id", "workflow", "status", "generation", "due", "finished_at", "pruned_at", "journal").
+		Select("id", "workflow", "status", "failure_code", "generation", "due", "finished_at", "pruned_at", "journal").
 		Where("queue", s.name).Where("id", id), &row); err != nil {
 		return models.History{}, err
 	}
@@ -48,6 +48,9 @@ func (s *Store) Show(ctx context.Context, id string) (models.History, error) {
 	}
 	history := models.History{Run: row.Run, Steps: []models.StepInfo{}}
 	for key, r := range records {
+		if key == "" {
+			continue
+		}
 		kind, _, _ := strings.Cut(r.Kind, ":")
 		history.Steps = append(history.Steps, models.StepInfo{Key: key, Kind: kind, Attempts: r.Attempts, Failure: r.Failure, Until: r.Until, Completed: r.Failure == "" && (r.Data != nil || kind == "sleep" && !time.Now().Before(r.Until))})
 	}
@@ -59,9 +62,9 @@ func (s *Store) Show(ctx context.Context, id string) (models.History, error) {
 // may already have been observed by a parent, so only retry failed roots.
 func (s *Store) Retry(ctx context.Context, id string) error {
 	result, err := s.db.WithContext(ctx).Query().Exec(`UPDATE gw_runs SET status='ready',
- due=now(),dispatch_after=now(),finished_at=NULL,wait_topic='',
+ due=now(),dispatch_after=now(),finished_at=NULL,wait_topic='',failure_code='',
  journal=COALESCE((SELECT jsonb_object_agg(key,value) FROM jsonb_each(journal)
- WHERE NOT (value->>'Kind'='step' AND COALESCE(value->>'Failure','')='failed')),'{}'::jsonb)
+ WHERE key<>'' AND NOT (value->>'Kind'='step' AND COALESCE(value->>'Failure','') IN ('failed','transient_exhausted'))),'{}'::jsonb)
  WHERE queue=? AND id=? AND status='failed' AND parent IS NULL AND pruned_at IS NULL`, s.name, id)
 	if err != nil {
 		return err
@@ -94,4 +97,18 @@ func (s *Store) Prune(ctx context.Context, before time.Time) (int64, error) {
 		return err
 	})
 	return count, err
+}
+
+func (s *Store) Snapshot(ctx context.Context) (models.QueueStatus, error) {
+	var status models.QueueStatus
+	err := s.db.WithContext(ctx).Query().Raw(`SELECT
+ count(*) FILTER (WHERE status='ready') AS ready,
+ count(*) FILTER (WHERE status='running') AS running,
+ count(*) FILTER (WHERE status='waiting') AS waiting,
+ count(*) FILTER (WHERE status='failed') AS failed,
+ count(*) FILTER (WHERE status='running' AND lease_until<=now()) AS expired_leases,
+ COALESCE(floor(extract(epoch FROM now() - min(due) FILTER (WHERE status IN ('ready','waiting') AND due<=now()))),0)::bigint AS oldest_pending_seconds
+ FROM gw_runs WHERE queue=? AND status IN ('ready','running','waiting','failed')`, s.name).Scan(&status)
+	status.Store = "postgres"
+	return status, err
 }

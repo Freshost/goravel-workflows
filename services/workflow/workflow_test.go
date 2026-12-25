@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -35,9 +36,19 @@ func TestMigrationPreservesCallerTransaction(t *testing.T) {
 	defer db.SetQuery(original)
 	defer tx.Rollback()
 	db.SetQuery(tx)
-	require.NoError(t, e.Migrate(t.Context()))
-	_, err = tx.Exec("SELECT 1")
+	legacy, err := os.ReadFile("../../migrations/001_workflows.sql")
 	require.NoError(t, err)
+	_, err = tx.Exec("CREATE SCHEMA upgrade_test; SET LOCAL search_path TO upgrade_test")
+	require.NoError(t, err)
+	_, err = tx.Exec(string(legacy))
+	require.NoError(t, err)
+	_, err = tx.Exec(`INSERT INTO gw_runs (id,workflow,queue,partition_key,priority,input,journal,status) VALUES ('legacy','sample','tasks','',0,'{}','{"first":{"Kind":"step","Data":42}}','completed')`)
+	require.NoError(t, err)
+	require.NoError(t, e.Migrate(t.Context()))
+	require.NoError(t, e.Migrate(t.Context()))
+	var preserved bool
+	require.NoError(t, tx.Raw("SELECT finished_at IS NOT NULL AND failure_code='' AND wait_child IS NULL AND journal->'first'->>'Data'='42' FROM gw_runs WHERE id='legacy'").Scan(&preserved))
+	require.True(t, preserved)
 	require.NoError(t, tx.Rollback())
 }
 
@@ -171,6 +182,12 @@ func TestFenceAndLimit(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, e.Resume(ctx, "a"))
 	require.ErrorIs(t, stale.Finish(ctx, nil, false), contracts.ErrLostLease)
+	require.ErrorIs(t, stale.Renew(ctx, time.Minute), contracts.ErrLostLease)
+	require.ErrorIs(t, stale.Checkpoint(ctx, []byte("{}")), contracts.ErrLostLease)
+	require.ErrorIs(t, stale.Suspend(ctx, time.Now(), "", 0), contracts.ErrLostLease)
+	require.ErrorIs(t, stale.Child(ctx, models.Request{}), contracts.ErrLostLease)
+	_, _, err = stale.Receive(ctx, "topic", 0, time.Now())
+	require.ErrorIs(t, err, contracts.ErrLostLease)
 	require.NoError(t, e.Resume(ctx, "b"))
 	require.EqualValues(t, 2, calls.Load())
 }
@@ -204,6 +221,9 @@ func TestChildrenAndCancellation(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, e.Resume(ctx, id))
 	}
+	var waiting bool
+	require.NoError(t, db.Raw("SELECT wait_child='parenta' AND due>now()+interval '30 seconds' FROM gw_runs WHERE id='parent'").Scan(&waiting))
+	require.True(t, waiting)
 	require.NoError(t, e.Cancel(ctx, "cancel", true))
 	for _, id := range []string{"cancel", "cancela", "cancelb"} {
 		state, err := e.Status(ctx, id)
@@ -213,8 +233,9 @@ func TestChildrenAndCancellation(t *testing.T) {
 	for _, id := range []string{"parenta", "parentb"} {
 		require.NoError(t, e.Resume(ctx, id))
 	}
-	_, err := db.Exec("UPDATE gw_runs SET due=now() WHERE id='parent'")
+	ids, err := e.Due(ctx)
 	require.NoError(t, err)
+	require.Equal(t, []string{"parent"}, ids)
 	require.NoError(t, e.Resume(ctx, "parent"))
 	wait, stop := context.WithTimeout(ctx, time.Second)
 	defer stop()

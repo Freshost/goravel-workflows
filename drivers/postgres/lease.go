@@ -34,6 +34,14 @@ func (l *lease) Finish(ctx context.Context, data []byte, success bool) error {
 	return l.update(ctx, values)
 }
 
+func (l *lease) Fail(ctx context.Context, code string) error {
+	return l.update(ctx, map[string]any{"status": "failed", "failure_code": code, "lease_until": nil, "finished_at": db.Raw("now()")})
+}
+
+func (l *lease) SuspendChild(ctx context.Context, id string, deadline time.Time) error {
+	return l.update(ctx, map[string]any{"status": "waiting", "wait_child": id, "due": deadline, "dispatch_after": db.Raw("now()"), "lease_until": nil})
+}
+
 func (l *lease) active(q orm.Query) orm.Query {
 	return q.Table("gw_runs").Where("queue", l.queue).Where("id", l.id).Where("generation", l.gen).Where("status", "running").Where("lease_until > clock_timestamp()")
 }
@@ -52,7 +60,10 @@ func (l *lease) update(ctx context.Context, values map[string]any) error {
 // A suspended partition head retains its place through retries. Claim rechecks
 // eligibility because broker ordering, duplicate deliveries and timing can vary.
 const eligible = `r.queue=? AND ((r.status IN ('ready','waiting') AND r.due<=now())
- OR (r.status='running' AND r.lease_until<=now()))
+ OR (r.status='running' AND r.lease_until<=now())
+ OR (r.status='waiting' AND r.wait_child IS NOT NULL AND EXISTS (
+ SELECT 1 FROM gw_runs child WHERE child.id=r.wait_child AND child.parent=r.id
+ AND child.queue=r.queue AND child.status IN ('completed','failed','cancelled'))))
  AND (r.partition_key='' OR NOT EXISTS(
  SELECT 1 FROM gw_runs p WHERE p.queue=r.queue AND p.partition_key=r.partition_key
  AND p.status IN ('ready','waiting','running') AND
@@ -83,7 +94,7 @@ func (e *Store) Claim(ctx context.Context, id string, limit int, ttl time.Durati
 			return err
 		}
 		return tx.Raw(`UPDATE gw_runs r SET status='running',generation=generation+1,
- lease_until=now()+?*interval '1 millisecond', wait_topic='' WHERE `+eligible+`
+ lease_until=now()+?*interval '1 millisecond', wait_topic='',wait_child=NULL WHERE `+eligible+`
  AND id=? AND (?::integer<=0 OR (SELECT count(*) FROM gw_runs WHERE queue=? AND status='running' AND lease_until>now())<?)
  RETURNING workflow,input,journal,generation`, ttl.Milliseconds(), e.name, id, limit, e.name, limit).Scan(&row)
 	})

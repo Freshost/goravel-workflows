@@ -4,10 +4,10 @@ import "time"
 
 // Run omits inputs, outputs, signal contents and step values.
 type Run struct {
-	ID, Workflow, Status string
-	Generation           int64
-	Due                  time.Time
-	FinishedAt, PrunedAt *time.Time
+	ID, Workflow, Status, FailureCode string
+	Generation                        int64
+	Due                               time.Time
+	FinishedAt, PrunedAt              *time.Time
 }
 
 type StepInfo struct {
@@ -20,4 +20,11 @@ type StepInfo struct {
 type History struct {
 	Run
 	Steps []StepInfo
+}
+
+// QueueStatus excludes sleeping timers from the age of pending work.
+type QueueStatus struct {
+	Queue, Connection, Driver, Store               string
+	Ready, Running, Waiting, Failed, ExpiredLeases int64
+	OldestPendingSeconds                           int64
 }

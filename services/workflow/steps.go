@@ -3,6 +3,7 @@ package workflow
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/freshost/goravel-workflows/contracts"
@@ -36,6 +37,7 @@ type Retry struct {
 type pause struct {
 	at    time.Time
 	topic string
+	child string
 }
 
 // RecheckAfter releases the worker until the next observation of durable
@@ -57,16 +59,29 @@ func must(err error) {
 	}
 }
 
+const defaultTransientRetries = 5
+
+func (c *Context) fail(code string) error {
+	if store, ok := c.lease.(contracts.FailureRecorder); ok {
+		return store.Fail(c, code)
+	}
+	return c.lease.Finish(c, nil, false)
+}
+
 func (c *Context) execute(fn handler, input []byte) (err error) {
 	defer func() {
 		switch v := recover().(type) {
 		case nil:
 		case pause:
+			if v.child != "" {
+				err = c.lease.(contracts.ChildWaiter).SuspendChild(c, v.child, v.at)
+				return
+			}
 			err = c.lease.Suspend(c, v.at, v.topic, c.cursor(v.topic))
 		case abort:
 			err = v.err
 		default:
-			err = c.lease.Finish(c, nil, false)
+			err = c.fail("panic")
 		}
 	}()
 	out, runErr := fn(c, input)
@@ -74,14 +89,31 @@ func (c *Context) execute(fn handler, input []byte) (err error) {
 		return c.lease.Suspend(c, time.Now().Add(wait.delay), "", 0)
 	}
 	if IsTransient(runErr) {
+		// Empty keys are forbidden in user steps and reserved for handler retries.
+		r := c.journal[""]
+		if r.Attempts >= defaultTransientRetries {
+			return c.fail("transient_exhausted")
+		}
+		r.Kind = "handler"
+		r.Attempts++
+		c.save("", r)
 		return c.lease.Suspend(c, time.Now().Add(5*time.Second), "", 0)
 	}
 	if runErr != nil {
-		return c.lease.Finish(c, nil, false)
+		if errors.Is(runErr, ErrFailed) {
+			return c.fail("step_failed")
+		}
+		if errors.Is(runErr, context.DeadlineExceeded) {
+			return c.fail("timeout")
+		}
+		if errors.Is(runErr, ErrCancelled) {
+			return c.fail("cancelled_dependency")
+		}
+		return c.fail("handler_error")
 	}
 	data, err := json.Marshal(out)
 	if err != nil {
-		return c.lease.Finish(c, nil, false)
+		return c.fail("result_encoding")
 	}
 	return c.lease.Finish(c, data, true)
 }
@@ -113,7 +145,7 @@ func decode[T any](r record) (out T, err error) {
 		err = context.DeadlineExceeded
 	case "cancelled":
 		err = ErrCancelled
-	case "failed":
+	case "failed", "transient_exhausted":
 		err = ErrFailed
 	}
 	return
@@ -134,10 +166,14 @@ func Step[T any](c *Context, key string, p Retry, fn func(context.Context) (T, e
 	must(c.lease.Renew(c, c.e.lease))
 	out, err := fn(c)
 	must(c.Err())
-	if IsTransient(err) && p.Retryable == nil {
-		panic(pause{at: time.Now().Add(5 * time.Second)})
-	}
 	r.Attempts++
+	if IsTransient(err) && p.Retryable == nil && p.MaxRetries == 0 {
+		if r.Attempts <= defaultTransientRetries {
+			c.save(key, r)
+			panic(pause{at: time.Now().Add(5 * time.Second)})
+		}
+		r.Failure = "transient_exhausted"
+	}
 	if err != nil && r.Attempts <= p.MaxRetries && (p.Retryable == nil || p.Retryable(err)) {
 		delay, cap := p.Base, p.Max
 		if delay <= 0 {
@@ -153,7 +189,7 @@ func Step[T any](c *Context, key string, p Retry, fn func(context.Context) (T, e
 		c.save(key, r)
 		panic(pause{at: r.Until})
 	}
-	if err != nil {
+	if err != nil && r.Failure == "" {
 		r.Failure = "failed"
 	}
 	data, marshalErr := json.Marshal(out)

@@ -57,3 +57,18 @@ type Operations interface {
 	Prune(context.Context, time.Time) (int64, error)
 	Cancel(context.Context, string, bool) error
 }
+
+// ChildWaiter allows stores to wake a parent on child termination or timeout.
+type ChildWaiter interface {
+	SuspendChild(ctx context.Context, id string, deadline time.Time) error
+}
+
+// FailureRecorder atomically records an engine-defined failure category.
+type FailureRecorder interface {
+	Fail(ctx context.Context, code string) error
+}
+
+// Monitor returns a queue-scoped snapshot without consuming a job.
+type Monitor interface {
+	Snapshot(context.Context) (models.QueueStatus, error)
+}
