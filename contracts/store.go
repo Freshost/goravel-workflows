@@ -72,3 +72,8 @@ type FailureRecorder interface {
 type Monitor interface {
 	Snapshot(context.Context) (models.QueueStatus, error)
 }
+
+// BrokerHealth is an optional non-consuming check on a queue driver.
+type BrokerHealth interface {
+	CheckQueue(context.Context, string) error
+}

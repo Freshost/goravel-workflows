@@ -52,6 +52,10 @@ func (e *Engine) Dispatch(ctx context.Context) error {
 // RunDispatcher owns its Goravel scheduler so stopping a worker never stops
 // unrelated application tasks or leaves callbacks behind on restart.
 func (e *Engine) RunDispatcher(ctx context.Context) error {
+	if e.RetentionDays < 0 || e.RetentionDays > 36500 {
+		return errors.New("invalid workflow retention")
+	}
+
 	dispatch := func() {
 		if err := e.Dispatch(ctx); err != nil && ctx.Err() == nil {
 			slog.Error("workflow dispatch failed", "queue", e.name, "error_type", fmt.Sprintf("%T", err))
@@ -73,7 +77,24 @@ func (e *Engine) RunDispatcher(ctx context.Context) error {
 		}
 		dispatch()
 	}).EverySecond().SkipIfStillRunning().Name("workflows.dispatch." + e.name)
-	scheduler.Register([]contracts.Event{event})
+	events := []contracts.Event{event}
+	if e.RetentionDays != 0 {
+
+		pruner, ok := e.Store.(interface {
+			Prune(context.Context, time.Time) (int64, error)
+		})
+		if !ok {
+			return errors.New("workflow store does not support retention")
+		}
+		prune := func() {
+			if _, err := pruner.Prune(ctx, time.Now().UTC().AddDate(0, 0, -e.RetentionDays)); err != nil && ctx.Err() == nil {
+				slog.Error("workflow history pruning failed", "queue", e.name, "error_type", fmt.Sprintf("%T", err))
+			}
+		}
+		prune()
+		events = append(events, scheduler.Call(prune).Hourly().SkipIfStillRunning().Name("workflows.prune."+e.name))
+	}
+	scheduler.Register(events)
 	scheduler.Run()
 	if err := <-stopped; err != nil {
 		return err

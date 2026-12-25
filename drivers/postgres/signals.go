@@ -111,7 +111,7 @@ func (l *lease) Child(ctx context.Context, r models.Request) error {
 		if err := l.lock(tx); err != nil {
 			return err
 		}
-		if r.Queue != l.queue {
+		if r.Queue != l.queue || (l.partition != "" && l.partition == r.Partition) {
 			return contracts.ErrConflict
 		}
 		return insert(tx, r, l.id)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -65,12 +66,13 @@ func (s *Store) Retry(ctx context.Context, id string) error {
  due=now(),dispatch_after=now(),finished_at=NULL,wait_topic='',failure_code='',
  journal=COALESCE((SELECT jsonb_object_agg(key,value) FROM jsonb_each(journal)
  WHERE key<>'' AND NOT (value->>'Kind'='step' AND COALESCE(value->>'Failure','') IN ('failed','transient_exhausted'))),'{}'::jsonb)
- WHERE queue=? AND id=? AND status='failed' AND parent IS NULL AND pruned_at IS NULL`, s.name, id)
+ WHERE queue=? AND id=? AND status='failed' AND parent IS NULL AND pruned_at IS NULL
+ AND NOT EXISTS (SELECT 1 FROM jsonb_each(journal) WHERE value->>'Kind'<>'step' AND COALESCE(value->>'Failure','')<>'')`, s.name, id)
 	if err != nil {
 		return err
 	}
 	if result.RowsAffected != 1 {
-		return contracts.ErrConflict
+		return fmt.Errorf("%w: retry requires a failed root without failed child or signal waits", contracts.ErrConflict)
 	}
 	return nil
 }

@@ -3,6 +3,7 @@ package workflow
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/freshost/goravel-workflows/contracts"
 	"github.com/freshost/goravel-workflows/models"
@@ -26,4 +27,23 @@ func (e *Engine) Snapshot(ctx context.Context) (models.QueueStatus, error) {
 	status.Connection = e.connection
 	status.Driver = driver.Driver()
 	return status, err
+}
+
+// CheckBroker uses a host probe or a driver implementing BrokerHealth.
+func (e *Engine) CheckBroker(ctx context.Context) (bool, error) {
+	probe := e.BrokerHealth
+	if probe == nil {
+		driver, err := e.queues.Connection(e.connection)
+		if err != nil {
+			return false, err
+		}
+		supported, ok := driver.(contracts.BrokerHealth)
+		if !ok {
+			return false, nil
+		}
+		probe = supported.CheckQueue
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return true, probe(ctx, e.name)
 }

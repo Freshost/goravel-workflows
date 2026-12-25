@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -44,7 +46,7 @@ func (e *Store) Schedule(ctx context.Context, s models.Schedule) error {
 	}
 	_, err = e.db.WithContext(ctx).Query().Exec(`INSERT INTO gw_schedules(name,workflow,queue,expression,zone,input,next_at)
  VALUES(?,?,?,?,?,?,?) ON CONFLICT(queue,name) DO UPDATE SET
- workflow=excluded.workflow,expression=excluded.expression,zone=excluded.zone,input=excluded.input,next_at=excluded.next_at
+ workflow=excluded.workflow,expression=excluded.expression,zone=excluded.zone,input=excluded.input,next_at=excluded.next_at,retry_after=NULL
  WHERE gw_schedules.queue=excluded.queue AND (gw_schedules.workflow,gw_schedules.expression,gw_schedules.zone,gw_schedules.input)
  IS DISTINCT FROM (excluded.workflow,excluded.expression,excluded.zone,excluded.input)`, s.Name, s.Workflow, e.name, s.Expression, s.Zone, string(s.Input), next)
 	return err
@@ -64,18 +66,28 @@ func (e *Store) Schedules(ctx context.Context, prefix string) ([]models.Schedule
 
 func (e *Store) fire(ctx context.Context) error {
 	for i := 0; i < 64; i++ {
-		err := e.fireOne(ctx)
+		var row models.Schedule
+		err := e.fireOne(ctx, &row)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
-		if err != nil {
+		if err == nil {
+			continue
+		}
+		if row.Name == "" || ctx.Err() != nil {
+			return err
+		}
+		// Preserve the original tick. A concurrent reschedule must win.
+		slog.Error("workflow schedule deferred", "queue", e.name, "schedule", row.Name, "error_type", fmt.Sprintf("%T", err))
+		if _, err = e.db.WithContext(ctx).Query().Exec(`UPDATE gw_schedules SET retry_after=now()+interval '1 minute'
+   WHERE queue=? AND name=? AND next_at=? AND (retry_after IS NULL OR retry_after<=now())`, e.name, row.Name, row.Next); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (e *Store) fireOne(ctx context.Context) error {
+func (e *Store) fireOne(ctx context.Context, s *models.Schedule) error {
 	return e.db.WithContext(ctx).Transaction(func(tx orm.Query) error {
 		var row struct {
 			Name, Workflow, Expression, Zone string
@@ -83,7 +95,7 @@ func (e *Store) fireOne(ctx context.Context) error {
 			NextAt, CheckedAt                time.Time
 		}
 		err := tx.Raw(`SELECT name,workflow,expression,zone,input,next_at,now() AS checked_at FROM gw_schedules
- WHERE queue=? AND next_at<=now() ORDER BY next_at LIMIT 1 FOR UPDATE SKIP LOCKED`, e.name).Scan(&row)
+ WHERE queue=? AND next_at<=now() AND (retry_after IS NULL OR retry_after<=now()) ORDER BY next_at LIMIT 1 FOR UPDATE SKIP LOCKED`, e.name).Scan(&row)
 		if err != nil {
 			return err
 		}
@@ -91,8 +103,8 @@ func (e *Store) fireOne(ctx context.Context) error {
 			return sql.ErrNoRows
 		}
 		now := row.CheckedAt
-		s := models.Schedule{Name: row.Name, Workflow: row.Workflow, Zone: row.Zone, Expression: row.Expression, Next: row.NextAt, Input: row.Input}
-		next, err := nextOccurrence(s, now)
+		*s = models.Schedule{Name: row.Name, Workflow: row.Workflow, Zone: row.Zone, Expression: row.Expression, Next: row.NextAt, Input: row.Input}
+		next, err := nextOccurrence(*s, now)
 		if err != nil {
 			return err
 		}
@@ -107,7 +119,7 @@ func (e *Store) fireOne(ctx context.Context) error {
 				return err
 			}
 		}
-		_, err = tx.Table("gw_schedules").Where("name", s.Name).Where("queue", e.name).Update("next_at", next)
+		_, err = tx.Table("gw_schedules").Where("name", s.Name).Where("queue", e.name).Update(map[string]any{"next_at": next, "retry_after": nil})
 		return err
 	})
 }

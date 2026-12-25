@@ -1,7 +1,9 @@
 package commands
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/freshost/goravel-workflows/contracts"
@@ -23,7 +25,19 @@ func Monitor(resolve func() (contracts.Monitor, error)) []console.Command {
 				if status.ExpiredLeases > 0 {
 					return fmt.Errorf("%d expired workflow leases", status.ExpiredLeases)
 				}
-				ctx.Line("Workflow storage and queue registration OK")
+				message := "Workflow storage and queue registration OK. Broker probe unavailable."
+				if checker, ok := monitor.(interface {
+					CheckBroker(context.Context) (bool, error)
+				}); ok {
+					checked, err := checker.CheckBroker(ctx)
+					if err != nil {
+						return errors.New("workflow broker probe failed")
+					}
+					if checked {
+						message = "Workflow storage, queue registration and broker probe OK"
+					}
+				}
+				ctx.Line(message)
 				return nil
 			}
 			data, err := json.MarshalIndent(status, "", "  ")

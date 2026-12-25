@@ -52,6 +52,10 @@ func NewWorkflow(app foundation.Application) (*workflow.Engine, error) {
 		ctx = context.Background()
 	}
 	e.WithContext(ctx)
+	e.RetentionDays = cfg.GetInt("workflows.retention_days", 0)
+	if e.RetentionDays < 0 || e.RetentionDays > 36500 {
+		return nil, errors.New("workflow retention must be between 0 and 36500 days")
+	}
 	e.Limit = cfg.GetInt("workflows.limit", 0)
 	if e.Limit < 0 {
 		return nil, ErrInvalidLimit

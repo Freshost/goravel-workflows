@@ -3,6 +3,8 @@ package postgres
 import (
 	"context"
 	"database/sql"
+	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/goravel/framework/contracts/database/orm"
@@ -15,6 +17,7 @@ type lease struct {
 	db        orm.Orm
 	id, queue string
 	gen       int64
+	partition string
 }
 
 func (l *lease) Renew(ctx context.Context, d time.Duration) error {
@@ -71,7 +74,7 @@ const eligible = `r.queue=? AND ((r.status IN ('ready','waiting') AND r.due<=now
 
 func (e *Store) Due(ctx context.Context) ([]string, error) {
 	if err := e.fire(ctx); err != nil {
-		return nil, err
+		slog.Error("workflow schedule scan failed", "queue", e.name, "error_type", fmt.Sprintf("%T", err))
 	}
 	var ids []string
 	err := e.db.WithContext(ctx).Query().Raw(`WITH batch AS (
@@ -84,9 +87,9 @@ func (e *Store) Due(ctx context.Context) ([]string, error) {
 
 func (e *Store) Claim(ctx context.Context, id string, limit int, ttl time.Duration) (*contracts.Claim, error) {
 	var row struct {
-		Workflow       string
-		Input, Journal []byte
-		Generation     int64
+		Workflow, PartitionKey string
+		Input, Journal         []byte
+		Generation             int64
 	}
 	err := e.db.WithContext(ctx).Transaction(func(tx orm.Query) error {
 		// Serialize only the admission decision across competing worker processes.
@@ -96,7 +99,7 @@ func (e *Store) Claim(ctx context.Context, id string, limit int, ttl time.Durati
 		return tx.Raw(`UPDATE gw_runs r SET status='running',generation=generation+1,
  lease_until=now()+?*interval '1 millisecond', wait_topic='',wait_child=NULL WHERE `+eligible+`
  AND id=? AND (?::integer<=0 OR (SELECT count(*) FROM gw_runs WHERE queue=? AND status='running' AND lease_until>now())<?)
- RETURNING workflow,input,journal,generation`, ttl.Milliseconds(), e.name, id, limit, e.name, limit).Scan(&row)
+ RETURNING workflow,input,journal,generation,partition_key`, ttl.Milliseconds(), e.name, id, limit, e.name, limit).Scan(&row)
 	})
 	if err != nil {
 		return nil, err
@@ -105,5 +108,5 @@ func (e *Store) Claim(ctx context.Context, id string, limit int, ttl time.Durati
 	if row.Generation == 0 {
 		return nil, sql.ErrNoRows
 	}
-	return &contracts.Claim{Lease: &lease{db: e.db, id: id, queue: e.name, gen: row.Generation}, Workflow: row.Workflow, Input: row.Input, Journal: row.Journal}, nil
+	return &contracts.Claim{Lease: &lease{db: e.db, id: id, queue: e.name, gen: row.Generation, partition: row.PartitionKey}, Workflow: row.Workflow, Input: row.Input, Journal: row.Journal}, nil
 }

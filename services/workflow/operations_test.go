@@ -39,7 +39,7 @@ func TestAdministration(t *testing.T) {
 	require.NoError(t, e.Migrate(ctx))
 	var versions int
 	require.NoError(t, orm.Query().Raw("SELECT count(*) FROM gw_migrations").Scan(&versions))
-	require.Equal(t, 3, versions)
+	require.Equal(t, 4, versions)
 	store := e.Store.(contracts.Operations)
 	actions := commands.Operations(func() (contracts.Operations, error) { return store, nil })
 	run := func(name, id string) string {
