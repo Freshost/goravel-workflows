@@ -2,12 +2,7 @@ package workflows
 
 import (
 	"context"
-	"fmt"
-	contractsdb "github.com/goravel/framework/contracts/database/db"
-	"github.com/goravel/framework/contracts/log"
-	dbdriver "github.com/goravel/framework/database/driver"
 	"os"
-	"runtime/debug"
 	"testing"
 
 	goravelnats "github.com/Freshost/goravel-nats"
@@ -15,8 +10,11 @@ import (
 	"github.com/goravel/framework/config"
 	"github.com/goravel/framework/contracts/database/driver"
 	"github.com/goravel/framework/contracts/database/orm"
+	"github.com/goravel/framework/contracts/foundation"
+	"github.com/goravel/framework/contracts/log"
 	q "github.com/goravel/framework/contracts/queue"
 	"github.com/goravel/framework/database/db"
+	dbdriver "github.com/goravel/framework/database/driver"
 	frameworkorm "github.com/goravel/framework/database/orm"
 	"github.com/goravel/framework/foundation/json"
 	"github.com/goravel/framework/queue"
@@ -36,19 +34,10 @@ func (l testLog) Errorf(format string, args ...any)   { l.t.Logf(format, args...
 func (l testLog) Warningf(format string, args ...any) { l.t.Logf(format, args...) }
 func (l testLog) Error(args ...any)                   { l.t.Log(args...) }
 
-type tracedDB struct{ contractsdb.DB }
+// The PostgreSQL grammar resolves the JSON codec from its provider on every update.
+type testApp struct{ foundation.Application }
 
-func (d tracedDB) Connection(name string) contractsdb.DB { return tracedDB{d.DB.Connection(name)} }
-func (d tracedDB) Transaction(fn func(contractsdb.Tx) error) error {
-	return d.DB.Transaction(func(tx contractsdb.Tx) (err error) {
-		defer func() {
-			if v := recover(); v != nil {
-				err = fmt.Errorf("%v\n%s", v, debug.Stack())
-			}
-		}()
-		return fn(tx)
-	})
-}
+func (testApp) GetJson() foundation.Json { return json.New() }
 
 func fixture(t *testing.T) (orm.Orm, q.Queue, *nats.Conn) {
 	t.Helper()
@@ -56,6 +45,9 @@ func fixture(t *testing.T) (orm.Orm, q.Queue, *nats.Conn) {
 		t.Skip("requires disposable PostgreSQL and JetStream")
 	}
 	t.Setenv("APP_KEY", "0123456789abcdef0123456789abcdef")
+	previous := postgres.App
+	postgres.App = testApp{}
+	t.Cleanup(func() { postgres.App = previous })
 	c := config.NewApplication("")
 	c.Add("database", map[string]any{"default": "pg", "connections": map[string]any{"pg": map[string]any{
 		"host": "127.0.0.1", "port": "5432", "database": "postgres", "username": "postgres", "password": "fixture", "sslmode": "disable", "schema": "public",
@@ -90,7 +82,7 @@ func fixture(t *testing.T) (orm.Orm, q.Queue, *nats.Conn) {
 		"database": map[string]any{"driver": "database", "connection": "pg", "queue": "tasks"},
 		"nats":     map[string]any{"driver": "custom", "via": func() (q.Driver, error) { return goravelnats.NewQueue(js, "TEST", "test", jobs), nil }},
 	}})
-	return store, queue.NewApplication(queue.NewConfig(c), cacheApp, tracedDB{database}, jobs, json.New(), logger), nc
+	return store, queue.NewApplication(queue.NewConfig(c), cacheApp, database, jobs, json.New(), logger), nc
 }
 
 type probe struct{}
