@@ -3,7 +3,6 @@ package workflows
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"time"
 
 	"github.com/freshost/goravel-workflows/contracts"

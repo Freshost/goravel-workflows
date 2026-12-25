@@ -38,3 +38,9 @@ Use `Sleep(c, key, duration)` and `WaitForSignal[T](c, key, topic, timeout)` to 
 Use `Schedule`, `Schedules(ctx, prefix)` and `Unschedule` on the target engine. A schedule uses a five- or six-field cron expression and IANA zone. The versioned handler accepts `Tick[T]` containing the schedule name, UTC scheduled time and typed input. Missed intervals are coalesced and ticks older than the current minute are skipped. Keep hosts synchronized.
 
 The journal is stored as JSONB on each run. Keep inputs and results small and store large objects externally. The package does not prune history. Retain run identities for the full deduplication window. Protect and back up the database, including recorded signals. No external side effect has an exactly-once guarantee.
+
+## Goravel integration
+
+The package follows [Goravel package development](https://www.goravel.dev/digging-deeper/package-development.html). The root provider owns the singleton, publishes the configuration and registers the Artisan commands. The facade uses the registered application. Prefer explicit resolution in application providers. The installer targets the Goravel 1.18 bootstrap layout. Uninstallation keeps customized configuration and all persisted data.
+
+The PostgreSQL implementation satisfies the [Store and Lease contracts](../contracts/store.go). Supply a custom implementation with `NewWithStore`. Store drivers must compare identity and input on duplicate creation, fail closed on unsupported caller transactions, and return `sql.ErrNoRows` for ineligible claims and absent signals. A lease is valid only for the claimed generation. The journal is an opaque JSON document. The signal cursor is the last consumed sequence for that topic. Queue drivers use the normal Goravel driver contract independently of storage.
