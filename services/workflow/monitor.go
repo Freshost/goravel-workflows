@@ -11,6 +11,9 @@ import (
 
 // Snapshot checks local job registration, queue resolution and durable queue state.
 func (e *Engine) Snapshot(ctx context.Context) (models.QueueStatus, error) {
+	if e.queues == nil {
+		return models.QueueStatus{}, ErrFakeUnsupported
+	}
 	monitor, ok := e.Store.(contracts.Monitor)
 	if !ok {
 		return models.QueueStatus{}, errors.New("workflow store does not support monitoring")
@@ -31,6 +34,9 @@ func (e *Engine) Snapshot(ctx context.Context) (models.QueueStatus, error) {
 
 // CheckBroker uses a host probe or a driver implementing BrokerHealth.
 func (e *Engine) CheckBroker(ctx context.Context) (bool, error) {
+	if e.queues == nil {
+		return false, ErrFakeUnsupported
+	}
 	probe := e.BrokerHealth
 	if probe == nil {
 		driver, err := e.queues.Connection(e.connection)

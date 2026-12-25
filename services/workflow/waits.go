@@ -25,7 +25,7 @@ func WaitForSignal[T any](c *Context, key, topic string, timeout time.Duration) 
 	}
 	r := c.begin(key, "signal:"+topic)
 	if r.Data != nil || r.Failure != "" {
-		return decode[T](r)
+		return decode[T](r, "signal_decoding")
 	}
 	if r.Until.IsZero() {
 		r.Until = time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -45,7 +45,7 @@ func WaitForSignal[T any](c *Context, key, topic string, timeout time.Duration) 
 		r.Signal, r.Data = seq, data
 	}
 	c.save(key, r)
-	return decode[T](r)
+	return decode[T](r, "signal_decoding")
 }
 
 // Child starts once, even when the parent replays before the first join.
@@ -64,7 +64,7 @@ func (d Definition[I, O]) Child(c *Context, in I, o models.Options) (Handle[O], 
 func (h Handle[O]) Await(c *Context, key string, timeout time.Duration) (O, error) {
 	r := c.begin(key, "child:"+h.ID)
 	if r.Data != nil || r.Failure != "" {
-		return decode[O](r)
+		return decode[O](r, "child_decoding")
 	}
 	if timeout > 0 && r.Until.IsZero() {
 		r.Until = time.Now().Add(timeout)
@@ -96,5 +96,5 @@ func (h Handle[O]) Await(c *Context, key string, timeout time.Duration) (O, erro
 		r.Failure = "timeout"
 	}
 	c.save(key, r)
-	return decode[O](r)
+	return decode[O](r, "child_decoding")
 }

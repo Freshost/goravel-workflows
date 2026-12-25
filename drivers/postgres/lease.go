@@ -17,7 +17,6 @@ type lease struct {
 	db        orm.Orm
 	id, queue string
 	gen       int64
-	partition string
 }
 
 func (l *lease) Renew(ctx context.Context, d time.Duration) error {
@@ -62,8 +61,8 @@ func (l *lease) update(ctx context.Context, values map[string]any) error {
 
 const queueLock = "SELECT pg_advisory_xact_lock(hashtextextended(?, 142))"
 
-// A suspended partition head retains its place through retries. Claim rechecks
-// eligibility because broker ordering, duplicate deliveries and timing can vary.
+// Running and suspended owners precede every ready run, including manual retries.
+// Generation must remain monotonic for fencing even after a run is requeued.
 const eligible = `r.queue=? AND NOT EXISTS (SELECT 1 FROM gw_paused_queues WHERE queue=r.queue) AND ((r.status IN ('ready','waiting') AND r.due<=now())
  OR (r.status='running' AND r.lease_until<=now())
  OR (r.status='waiting' AND r.wait_child IS NOT NULL AND EXISTS (
@@ -72,7 +71,7 @@ const eligible = `r.queue=? AND NOT EXISTS (SELECT 1 FROM gw_paused_queues WHERE
  AND (r.partition_key='' OR NOT EXISTS(
  SELECT 1 FROM gw_runs p WHERE p.queue=r.queue AND p.partition_key=r.partition_key
  AND p.status IN ('ready','waiting','running') AND
- (p.generation=0,p.priority,p.seq)<(r.generation=0,r.priority,r.seq)))`
+ (p.status='ready',p.priority,p.seq)<(r.status='ready',r.priority,r.seq)))`
 
 func (e *Store) Due(ctx context.Context) ([]string, error) {
 	if err := e.fire(ctx); err != nil {
@@ -89,9 +88,9 @@ func (e *Store) Due(ctx context.Context) ([]string, error) {
 
 func (e *Store) Claim(ctx context.Context, id string, limit int, ttl time.Duration) (*contracts.Claim, error) {
 	var row struct {
-		Workflow, PartitionKey string
-		Input, Journal         []byte
-		Generation             int64
+		Workflow       string
+		Input, Journal []byte
+		Generation     int64
 	}
 	err := e.db.WithContext(ctx).Transaction(func(tx orm.Query) error {
 		// Serialize only the admission decision across competing worker processes.
@@ -99,9 +98,9 @@ func (e *Store) Claim(ctx context.Context, id string, limit int, ttl time.Durati
 			return err
 		}
 		return tx.Raw(`UPDATE gw_runs r SET status='running',generation=generation+1,
- lease_until=now()+?*interval '1 millisecond', wait_topic='',wait_child=NULL WHERE `+eligible+`
+ lease_until=now()+?*interval '1 millisecond', failure_code='',wait_topic='',wait_child=NULL WHERE `+eligible+`
  AND id=? AND (?::integer<=0 OR (SELECT count(*) FROM gw_runs WHERE queue=? AND status='running' AND lease_until>now())<?)
- RETURNING workflow,input,journal,generation,partition_key`, ttl.Milliseconds(), e.name, id, limit, e.name, limit).Scan(&row)
+ RETURNING workflow,input,journal,generation`, ttl.Milliseconds(), e.name, id, limit, e.name, limit).Scan(&row)
 	})
 	if err != nil {
 		return nil, err
@@ -110,5 +109,12 @@ func (e *Store) Claim(ctx context.Context, id string, limit int, ttl time.Durati
 	if row.Generation == 0 {
 		return nil, sql.ErrNoRows
 	}
-	return &contracts.Claim{Lease: &lease{db: e.db, id: id, queue: e.name, gen: row.Generation, partition: row.PartitionKey}, Workflow: row.Workflow, Input: row.Input, Journal: row.Journal}, nil
+	return &contracts.Claim{Lease: &lease{db: e.db, id: id, queue: e.name, gen: row.Generation}, Workflow: row.Workflow, Input: row.Input, Journal: row.Journal}, nil
+}
+
+func (l *lease) WaitForDefinition(ctx context.Context, at time.Time) error {
+	return l.update(ctx, map[string]any{
+		"status": "waiting", "due": at, "dispatch_after": at, "lease_until": nil,
+		"failure_code": "definition_unavailable",
+	})
 }

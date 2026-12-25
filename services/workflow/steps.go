@@ -1,9 +1,11 @@
 package workflow
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"time"
 
 	"github.com/freshost/goravel-workflows/contracts"
@@ -82,6 +84,8 @@ func (c *Context) execute(fn handler, input []byte) (err error) {
 				return
 			}
 			err = c.lease.Suspend(c, v.at, v.topic, c.cursor(v.topic))
+		case decodeFailure:
+			err = c.fail(string(v))
 		case abort:
 			err = v.err
 		default:
@@ -143,9 +147,29 @@ func (c *Context) save(key string, r record) {
 	must(c.lease.Checkpoint(c, b))
 }
 
-func decode[T any](r record) (out T, err error) {
+type decodeFailure string
+
+// JSON null silently leaves scalar destinations at their zero value. A null
+// approval must not become a valid rejection. Respect custom JSON decoders.
+func decodePayload[T any](data []byte, failure decodeFailure) (out T) {
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		switch reflect.TypeFor[T]().Kind() {
+		case reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		default:
+			if _, ok := any(&out).(json.Unmarshaler); !ok {
+				panic(failure)
+			}
+		}
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		panic(failure)
+	}
+	return out
+}
+
+func decode[T any](r record, failure decodeFailure) (out T, err error) {
 	if r.Data != nil {
-		must(json.Unmarshal(r.Data, &out))
+		out = decodePayload[T](r.Data, failure)
 	}
 	switch r.Failure {
 	case "timeout":
@@ -163,7 +187,7 @@ func decode[T any](r record) (out T, err error) {
 func Step[T any](c *Context, key string, p Retry, fn func(context.Context) (T, error)) (T, error) {
 	r := c.begin(key, "step")
 	if r.Data != nil {
-		return decode[T](r)
+		return decode[T](r, "step_decoding")
 	}
 	if time.Now().Before(r.Until) {
 		panic(pause{at: r.Until})
@@ -205,7 +229,7 @@ func Step[T any](c *Context, key string, p Retry, fn func(context.Context) (T, e
 	}
 	r.Data = data
 	c.save(key, r)
-	return decode[T](r)
+	return decode[T](r, "step_decoding")
 }
 
 func Sleep(c *Context, key string, d time.Duration) {

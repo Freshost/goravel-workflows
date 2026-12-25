@@ -38,6 +38,9 @@ func (s *Store) Show(ctx context.Context, id string) (models.History, error) {
 		Where("queue", s.name).Where("id", id), &row); err != nil {
 		return models.History{}, err
 	}
+	if row.FailureCode == "journal_decoding" {
+		return models.History{Run: row.Run, Steps: []models.StepInfo{}}, nil
+	}
 	var records map[string]struct {
 		Kind, Failure string
 		Attempts      int
@@ -64,7 +67,8 @@ const retryRoots = `UPDATE gw_runs SET status='ready',
  journal=COALESCE((SELECT jsonb_object_agg(key,value) FROM jsonb_each(journal)
  WHERE key<>'' AND NOT (value->>'Kind'='step' AND COALESCE(value->>'Failure','') IN ('failed','transient_exhausted'))),'{}'::jsonb)
  WHERE queue=? AND status='failed' AND parent IS NULL AND pruned_at IS NULL
- AND NOT EXISTS (SELECT 1 FROM jsonb_each(journal) WHERE value->>'Kind'<>'step' AND COALESCE(value->>'Failure','')<>'')`
+ AND failure_code NOT IN ('input_decoding','signal_decoding','child_decoding','step_decoding','journal_decoding')
+ AND NOT EXISTS (SELECT 1 FROM jsonb_each(CASE WHEN jsonb_typeof(journal)='object' THEN journal ELSE '{}'::jsonb END) WHERE value->>'Kind'<>'step' AND COALESCE(value->>'Failure','')<>'')`
 
 // Retry preserves completed effects, timers and consumed signals. Child results
 // may already have been observed by a parent, so only retry failed roots.
@@ -74,7 +78,7 @@ func (s *Store) Retry(ctx context.Context, id string) error {
 		return err
 	}
 	if result.RowsAffected != 1 {
-		return fmt.Errorf("%w: retry requires a failed root without failed child or signal waits", contracts.ErrConflict)
+		return fmt.Errorf("%w: retry requires a failed root without decoding failures or failed waits", contracts.ErrConflict)
 	}
 	return nil
 }

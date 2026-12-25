@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"time"
 
 	"github.com/goravel/framework/contracts/database/orm"
 
@@ -21,12 +22,14 @@ type Recorder struct {
 // Fake creates an isolated producer for Start and EnqueueInTransaction tests.
 func Fake() *Recorder {
 	r := &Recorder{requests: make(map[string]models.Request)}
-	r.Engine = &Engine{name: "default", Store: &recordingStore{recorder: r}}
+	r.Engine = &Engine{name: "default", handlers: make(map[string]handler), Store: &recordingStore{recorder: r}}
 	return r
 }
 
+// ErrFakeUnsupported indicates an operation that needs a real workflow engine.
+var ErrFakeUnsupported = errors.New("fake workflows only record admission")
+
 type recordingStore struct {
-	contracts.Store
 	recorder *Recorder
 }
 
@@ -42,7 +45,7 @@ func (f *recordingStore) Create(ctx context.Context, r models.Request) error {
 func (f *recordingStore) CreateTx(_ orm.Query, r models.Request) error { return f.record(r) }
 
 func (f *recordingStore) Read(context.Context, string, string) (string, []byte, error) {
-	return "", nil, errors.New("fake workflows only record admission")
+	return "", nil, ErrFakeUnsupported
 }
 
 func (f *recordingStore) record(r models.Request) error {
@@ -68,3 +71,23 @@ func (r *Recorder) AssertStarted(t interface {
 		t.Errorf("expected workflow %q with ID %q to have started", name, id)
 	}
 }
+
+func (*recordingStore) Migrate(context.Context) error         { return ErrFakeUnsupported }
+func (*recordingStore) Due(context.Context) ([]string, error) { return nil, ErrFakeUnsupported }
+func (*recordingStore) Claim(context.Context, string, int, time.Duration) (*contracts.Claim, error) {
+	return nil, ErrFakeUnsupported
+}
+func (*recordingStore) Signal(context.Context, string, string, string, any) error {
+	return ErrFakeUnsupported
+}
+func (*recordingStore) Cancel(context.Context, string, bool) error      { return ErrFakeUnsupported }
+func (*recordingStore) Schedule(context.Context, models.Schedule) error { return ErrFakeUnsupported }
+func (*recordingStore) Schedules(context.Context, string) ([]models.Schedule, error) {
+	return nil, ErrFakeUnsupported
+}
+func (*recordingStore) Unschedule(context.Context, string) error { return ErrFakeUnsupported }
+
+type unsupportedWorker struct{}
+
+func (unsupportedWorker) Run() error      { return ErrFakeUnsupported }
+func (unsupportedWorker) Shutdown() error { return ErrFakeUnsupported }

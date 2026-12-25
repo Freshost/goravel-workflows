@@ -111,8 +111,22 @@ func (l *lease) Child(ctx context.Context, r models.Request) error {
 		if err := l.lock(tx); err != nil {
 			return err
 		}
-		if r.Queue != l.queue || (l.partition != "" && l.partition == r.Partition) {
+		if r.Queue != l.queue {
 			return contracts.ErrConflict
+		}
+		if r.Partition != "" {
+			var conflict bool
+			if err := tx.Raw(`WITH RECURSIVE ancestors AS (
+ SELECT id,parent,partition_key FROM gw_runs WHERE queue=? AND id=?
+ UNION
+ SELECT p.id,p.parent,p.partition_key FROM gw_runs p JOIN ancestors a ON p.id=a.parent WHERE p.queue=?
+)
+SELECT EXISTS(SELECT 1 FROM ancestors WHERE partition_key=?)`, l.queue, l.id, l.queue, r.Partition).Scan(&conflict); err != nil {
+				return err
+			}
+			if conflict {
+				return contracts.ErrConflict
+			}
 		}
 		return insert(tx, r, l.id)
 	})

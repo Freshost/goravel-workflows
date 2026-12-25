@@ -83,3 +83,8 @@ type QueueControl interface {
 	SetPaused(context.Context, bool) error
 	RetryAll(ctx context.Context, workflow string) (int64, error)
 }
+
+// DefinitionWaiter persists a diagnostic while another worker version is needed.
+type DefinitionWaiter interface {
+	WaitForDefinition(context.Context, time.Time) error
+}

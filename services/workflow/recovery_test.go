@@ -75,3 +75,31 @@ func TestWorkerProcessExit(t *testing.T) {
 	require.NoError(t, store.Query().Raw("SELECT count(*) FROM crash_receipts").Scan(&count))
 	require.Equal(t, 1, count)
 }
+
+func TestMissingDefinitionDefersWithoutLosingRun(t *testing.T) {
+	ctx := t.Context()
+	e, db := engine(t, "database")
+	d := Definition[int, int]{"delayed"}
+	h, err := d.Start(ctx, e, 42, models.Options{ID: "later"})
+	require.NoError(t, err)
+	require.NoError(t, e.Resume(ctx, h.ID))
+	require.NoError(t, e.Resume(ctx, h.ID))
+	ops := e.Store.(contracts.Operations)
+	waiting, err := ops.Show(ctx, h.ID)
+	require.NoError(t, err)
+	require.Equal(t, "waiting", waiting.Status)
+	require.Equal(t, "definition_unavailable", waiting.FailureCode)
+	require.EqualValues(t, 1, waiting.Generation)
+	require.True(t, waiting.Due.After(time.Now().Add(30*time.Second)))
+	require.NoError(t, d.Register(e, func(c *Context, n int) (int, error) { return n, nil }))
+	_, err = db.Query().Exec("UPDATE gw_runs SET due=now(),dispatch_after=now() WHERE id=?", h.ID)
+	require.NoError(t, err)
+	deliver(t, e, false)
+	completed, err := ops.Show(ctx, h.ID)
+	require.NoError(t, err)
+	require.Equal(t, "completed", completed.Status)
+	require.Empty(t, completed.FailureCode)
+	n, err := h.Result(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 42, n)
+}

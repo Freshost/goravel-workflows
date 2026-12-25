@@ -10,9 +10,11 @@ import (
 	"time"
 
 	"github.com/goravel/framework/contracts/queue"
-	contracts "github.com/goravel/framework/contracts/schedule"
+	schedulecontracts "github.com/goravel/framework/contracts/schedule"
 	"github.com/goravel/framework/log"
 	"github.com/goravel/framework/schedule"
+
+	"github.com/freshost/goravel-workflows/contracts"
 )
 
 type wake struct{ e *Engine }
@@ -52,6 +54,9 @@ func (e *Engine) Dispatch(ctx context.Context) error {
 // RunDispatcher owns its Goravel scheduler so stopping a worker never stops
 // unrelated application tasks or leaves callbacks behind on restart.
 func (e *Engine) RunDispatcher(ctx context.Context) error {
+	if e.queues == nil {
+		return ErrFakeUnsupported
+	}
 	if e.RetentionDays < 0 || e.RetentionDays > 36500 {
 		return errors.New("invalid workflow retention")
 	}
@@ -77,7 +82,7 @@ func (e *Engine) RunDispatcher(ctx context.Context) error {
 		}
 		dispatch()
 	}).EverySecond().SkipIfStillRunning().Name("workflows.dispatch." + e.name)
-	events := []contracts.Event{event}
+	events := []schedulecontracts.Event{event}
 	if e.RetentionDays != 0 {
 
 		pruner, ok := e.Store.(interface {
@@ -112,14 +117,8 @@ func (e *Engine) Resume(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	fn := e.handlers[claim.Workflow]
-	if fn == nil {
-		return errors.New("unregistered workflow version")
-	}
-	c := &Context{Context: ctx, e: e, ID: id, lease: claim.Lease, seen: map[string]bool{}}
-	if err = json.Unmarshal(claim.Journal, &c.journal); err != nil {
-		return err
-	}
+	c := &Context{Context: ctx, e: e, ID: id, lease: claim.Lease, seen: map[string]bool{},
+		event: Event{ID: id, Workflow: claim.Workflow, State: "claimed"}}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -141,9 +140,27 @@ func (e *Engine) Resume(ctx context.Context, id string) error {
 		}
 	}()
 	defer func() { cancel(); <-done }()
-	c.event = Event{ID: id, Workflow: claim.Workflow, State: "claimed"}
 	e.emit(c.event)
-	if err = c.execute(fn, claim.Input); err != nil {
+	fn := e.handlers[claim.Workflow]
+	switch {
+	case fn == nil:
+		c.event.State = "waiting"
+		c.event.FailureCode = "definition_unavailable"
+		at := time.Now().Add(time.Minute)
+		if waiter, ok := c.lease.(contracts.DefinitionWaiter); ok {
+			err = waiter.WaitForDefinition(ctx, at)
+		} else {
+			err = c.lease.Suspend(ctx, at, "", 0)
+		}
+		if err == nil {
+			slog.Warn("workflow definition unavailable", "queue", e.name, "workflow", claim.Workflow)
+		}
+	case json.Unmarshal(claim.Journal, &c.journal) != nil || c.journal == nil:
+		err = c.fail("journal_decoding")
+	default:
+		err = c.execute(fn, claim.Input)
+	}
+	if err != nil {
 		return err
 	}
 	e.emit(c.event)
@@ -151,6 +168,9 @@ func (e *Engine) Resume(ctx context.Context, id string) error {
 }
 
 func (e *Engine) Worker() queue.Worker {
+	if e.queues == nil {
+		return unsupportedWorker{}
+	}
 	return e.queues.Worker(queue.Args{Connection: e.connection, Queue: e.name, Tries: 1})
 }
 

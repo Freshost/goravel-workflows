@@ -73,11 +73,7 @@ func (d Definition[I, O]) Register(e *Engine, fn func(*Context, I) (O, error)) e
 		return errors.New("empty or duplicate workflow registration")
 	}
 	e.handlers[d.Name] = func(c *Context, b json.RawMessage) (any, error) {
-		var in I
-		if err := json.Unmarshal(b, &in); err != nil {
-			return nil, err
-		}
-		return fn(c, in)
+		return fn(c, decodePayload[I](b, "input_decoding"))
 	}
 	return nil
 }
