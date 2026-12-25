@@ -91,7 +91,7 @@ const insertRun = `INSERT INTO gw_runs(id,workflow,queue,partition_key,priority,
  IS NOT DISTINCT FROM
  (excluded.workflow,excluded.queue,excluded.partition_key,excluded.priority,excluded.input,excluded.parent)`
 
-func postgres(s string) string {
+func bindPostgres(s string) string {
 	for i := 1; strings.Contains(s, "?"); i++ {
 		s = strings.Replace(s, "?", fmt.Sprintf("$%d", i), 1)
 	}
@@ -143,7 +143,7 @@ type executor interface {
 }
 
 func insert(ctx context.Context, db executor, a []any) error {
-	res, err := db.ExecContext(ctx, postgres(insertRun), a...)
+	res, err := db.ExecContext(ctx, bindPostgres(insertRun), a...)
 	if err != nil {
 		return err
 	}
